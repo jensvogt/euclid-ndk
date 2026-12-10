@@ -209,6 +209,26 @@ Two, both narrow on purpose:
 For a process that outlives its token, set `session.tokenProvider` to something that re-reads the
 credentials file; the retry then has a fresh token to use.
 
+### Searching a listing
+
+Every listing that takes a `prefix` also takes a `matchType`, which says what the text is:
+
+```ts
+import { CONTAINS, REGEX } from "euclid-ndk";
+
+await session.eqs().listQueues({ prefix: "orders", matchType: CONTAINS });
+await session.eqs().listMessages(queueErn, { body: "order 17", matchType: CONTAINS });
+const count = await session.ens().countTopics({ prefix: "^audit-", matchType: REGEX });
+```
+
+`PREFIX` (the default), `ENDS_WITH` and `CONTAINS` take the text literally, so `a.b` does not also find
+`aXb`; `REGEX` reads it as MongoDB's (PCRE) dialect, unanchored unless it starts with `^` or ends with `$`.
+The server refuses an expression it cannot compile with a 400 rather than answering an empty page, which
+would read as "nothing matched". `total` on a page counts the matches. The default is left out of the
+request rather than sent, so a listing that asks for nothing new is the one an older server already
+understood. `countQueues` and `countTopics` are the total of a one-row listing, which is how `euclid-cli`
+counts them too.
+
 ## What EAM covers
 
 | Method | Action |
@@ -495,13 +515,13 @@ sends it either way, because there an empty value is the instruction.
 
 | Method | Action |
 | --- | --- |
-| `createQueue`, `listQueues`, `getQueueErn`, `existsQueue`, `getQueueMetadata`, `purgeQueue`, `purgeAllQueues`, `deleteQueue` | queues |
+| `createQueue`, `listQueues`, `countQueues`, `getQueueErn`, `existsQueue`, `getQueueMetadata`, `purgeQueue`, `purgeAllQueues`, `deleteQueue` | queues |
 | `deleteQueue({ ifEmpty })`, `purgeQueue({ background })` | removing one only if nothing is using it; emptying a backlog without waiting |
 | `addQueueTag`, `setQueueTag`, `deleteQueueTag` | queue tags |
 | `stopQueue`, `startQueue`, `setQueueVisibility` | what a queue hands out, and for how long |
 | `setQueueDelay`, `setQueueMaxMessageLength`, `setQueueMaxRetries` | how long a send is held back, how large it may be, and how often it may be received |
 | `sendMessage`, `sendMessageBatch`, `receiveMessages`, `receiveAllMessages`, `deleteMessage`, `deleteMessageById` | messages |
-| `listMessages`, `getMessageCount`, `getMessageMetadata` | inspecting a queue without consuming it |
+| `listMessages`, `getMessageCount`, `getMessageMetadata` | inspecting a queue without consuming it - `listMessages` searching by body |
 | `getMessageAttribute`, `setMessageAttribute`, `setMessageVisibility`, `updateMessageBody` | one message at a time |
 | `redriveDlq` | moving a dead letter queue's messages back where they came from |
 | `asInternal`, `metrics` | euclid's own traffic, and EQS's own metrics |
@@ -577,7 +597,7 @@ instrumentation says so rather than leaving the server to guess from a rate.
 
 | Method | Action |
 | --- | --- |
-| `createTopic`, `listTopics`, `getTopicErn`, `existsTopic`, `getTopicMetadata`, `purgeTopic`, `purgeAllTopics`, `deleteTopic` | topics |
+| `createTopic`, `listTopics`, `countTopics`, `getTopicErn`, `existsTopic`, `getTopicMetadata`, `purgeTopic`, `purgeAllTopics`, `deleteTopic` | topics |
 | `addTopicTag`, `setTopicTag`, `deleteTopicTag` | topic tags |
 | `stopTopic`, `startTopic` | holding delivery, and handing over what was held |
 | `resendMessages` | handing what the topic still holds to its subscribers again |
@@ -760,6 +780,24 @@ left in, they would be written back as two attributes of the caller's own, and t
 different answers and a caller should not have to tell them apart; `findItem` is the same read answering
 `null` instead, and only for a 404. `query` is the lookup EKV is for - it addresses a partition by key -
 while `scan` reads the table, which is right for an export and wrong for a lookup.
+
+A scan can still be narrowed - by when an item was last written, and by one attribute of any name - and
+ordered by key or by `SCAN_BY_MODIFIED`:
+
+```ts
+const changed = await ekv.scan("sessions", {
+  modifiedFrom: "2026-12-04T00:00:00Z",
+  attributeName: "host",
+  attributeValue: "laptop",
+  sortColumn: SCAN_BY_MODIFIED,
+  sortDirection: "desc",
+});
+```
+
+The filters narrow what comes back, not what is read: the table is walked whatever they say, so they save
+bandwidth rather than work, and `total` stays the table's item count. An attribute named without an operator
+is compared with `SORT_EQ`; a filter the server would refuse - an operator with no attribute, `SORT_BETWEEN`
+without both bounds - throws before the request is sent.
 
 ## What EAP covers
 

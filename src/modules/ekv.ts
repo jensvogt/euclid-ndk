@@ -103,10 +103,51 @@ export interface QueryOptions {
   pageIndex?: number;
 }
 
-/** How much of a table a scan reads at a time. */
+/** A scan in partition-key order. */
+export const SCAN_BY_PARTITION_KEY = "pk";
+/** A scan in sort-key order. */
+export const SCAN_BY_SORT_KEY = "sk";
+/** A scan in the order items were last written. */
+export const SCAN_BY_MODIFIED = "modified";
+
+/**
+ * How much of a table a scan reads at a time, in what order, and what it narrows the answer to.
+ *
+ * A filter that says nothing is left out of the request, since the server reads an absent one as "do
+ * not narrow by this". The filters narrow what comes back but not what is read: a scan walks the table
+ * whatever they say, so they save bandwidth rather than work.
+ */
 export interface ScanOptions {
+  /** The most items to return; 0 means no limit. */
   pageSize?: number;
+  /** The zero-based page, applied when `pageSize` is set. */
   pageIndex?: number;
+  /**
+   * {@link SCAN_BY_PARTITION_KEY}, {@link SCAN_BY_SORT_KEY} or {@link SCAN_BY_MODIFIED}. Only the
+   * columns stored beside an item, never one of its attributes; anything else is key order.
+   */
+  sortColumn?: string;
+  /** `desc` for descending; anything else ascends. */
+  sortDirection?: string;
+  /** ISO 8601; only items written at or after it. The server refuses one it cannot parse. */
+  modifiedFrom?: string;
+  /** ISO 8601; only items written at or before it. Refused if it is before `modifiedFrom`. */
+  modifiedTo?: string;
+  /**
+   * An attribute to compare - any attribute, not only a key one; reaching a key is what
+   * {@link EuclidEkv.query} is for.
+   */
+  attributeName?: string;
+  /**
+   * How to compare it, in the vocabulary a query uses for the sort key: {@link SORT_EQ} (the default
+   * once an attribute is named), {@link SORT_LT}, {@link SORT_LE}, {@link SORT_GT}, {@link SORT_GE},
+   * {@link SORT_BETWEEN} or {@link SORT_BEGINS_WITH}, the last for a string value only.
+   */
+  attributeOperator?: string;
+  /** What to compare against, typed as the attribute is written - a number compares as a number. */
+  attributeValue?: unknown;
+  /** The upper bound, for {@link SORT_BETWEEN} only. */
+  attributeUpper?: unknown;
 }
 
 /**
@@ -316,9 +357,32 @@ export class EuclidEkv extends ModuleClient {
    * This reads the table rather than an index: fine for a small table or an export, the wrong tool for a
    * lookup - {@link query} is that. A `pageSize` of 0 means no limit, so a scan of a large table with no
    * paging brings all of it back.
+   *
+   * The filters in {@link ScanOptions} narrow the page; `total` stays the table's item count, not the
+   * number that matched.
+   *
+   * @throws {Error} for a filter the server would refuse anyway: {@link SORT_BETWEEN} without both
+   *   bounds, or an operator with no attribute to compare.
    */
   async scan(table: string, options: ScanOptions = {}): Promise<ScanResult> {
-    const payload = { table, pageSize: options.pageSize ?? 0, pageIndex: options.pageIndex ?? 0 };
+    const payload: Record<string, unknown> = { table, pageSize: options.pageSize ?? 0, pageIndex: options.pageIndex ?? 0 };
+    if (options.sortColumn) payload.sortColumn = options.sortColumn;
+    if (options.sortDirection) payload.sortDirection = options.sortDirection;
+    if (options.modifiedFrom) payload.modifiedFrom = options.modifiedFrom;
+    if (options.modifiedTo) payload.modifiedTo = options.modifiedTo;
+    if (options.attributeName) {
+      // Naming an attribute without an operator tests it for equality, the condition almost always meant.
+      const attributeOperator = options.attributeOperator || SORT_EQ;
+      if (attributeOperator === SORT_BETWEEN && (options.attributeValue === undefined || options.attributeUpper === undefined)) {
+        throw new Error("a between filter needs both attributeValue and attributeUpper");
+      }
+      payload.attributeName = options.attributeName;
+      payload.attributeOperator = attributeOperator;
+      payload.attributeValue = options.attributeValue ?? null;
+      if (options.attributeUpper !== undefined) payload.attributeUpper = options.attributeUpper;
+    } else if (options.attributeOperator) {
+      throw new Error("attributeOperator needs an attributeName to compare");
+    }
     return toScanResult(await this.call("scan", payload));
   }
 
