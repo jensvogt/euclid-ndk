@@ -769,7 +769,7 @@ while `scan` reads the table, which is right for an export and wrong for a looku
 | Method | Action |
 | --- | --- |
 | `createApplication`, `updateApplication`, `copyApplication`, `redeployApplication`, `deleteApplication` | deploying |
-| `startApplication`, `stopApplication`, `restartApplication`, `rebalanceApplication`, `scaleApplication`, `listApplications`, `getApplication` | running |
+| `startApplication`, `stopApplication`, `restartApplication`, `rebalanceApplication`, `scaleApplication`, `listApplications`, `getApplication` | running - `listApplications(prefix, matchType)` matching the ID by prefix, suffix, substring or expression |
 | `applyInfrastructure`, `planInfrastructure` | making the installation match the application's own declaration, or seeing what that would do |
 | `listPlatforms`, `getPlatform`, `applyPlatform`, `planPlatform` | the shared infrastructure nobody's application owns |
 | `setApplicationLimits` | what one instance of an application may use |
@@ -1022,25 +1022,27 @@ is how a folder is checked before it is uploaded. It is a separate action rather
 deliberately: an older euclid ignores a field it does not know, so a flag sent to one would be applied for
 real, removals included, where an action it does not know it refuses.
 
-`prune: false` keeps what the declaration no longer names, turning a full reconcile into one that only
-adds. `adopted` is the fourth outcome beside created, updated and deleted: a resource the declaration
-names that already existed and is now recorded as this application's - nothing was made, and what was
-there is untouched.
+An apply creates what is missing with the settings the declaration names, brings what exists into line
+(`updated`, with what changed on each), adopts an untagged object of the right name (`adopted` - nothing was
+made, and what was there is untouched), and makes the access grants exactly the ones asked for.
 
 Three things to know before trusting one:
 
-* **The reconcile is full.** A resource this application created and the declaration no longer names is
-  *deleted*, with the messages or objects in it. That is why the call answers instead of just succeeding -
-  `deleted` names each one, so a removal nobody intended is visible rather than something to go looking for.
-* **`declared: false` is not a failure.** It means no declaration is stored; the four lists are empty and
-  nothing happened. An application that provisions by hand reads this way every time.
-* **`granted` and `revoked` repeat themselves.** Access roles are replaced wholesale rather than diffed, so
-  a re-apply that changes nothing still reports every `access-` role in both lists.
+* **Removal is only of what is empty.** A resource this application owned and the declaration no longer
+  names is deleted when it holds nothing; one with messages, items or objects in it is in `kept` with the
+  reason - `no longer declared, but it still holds 3 message(s)` - and stays owned, so the next apply offers
+  it again. A line removed from a file is not a decision to destroy what is in the queue. `prune: false`
+  keeps even the empty ones.
+* **`declared: false` is not a failure.** It means no declaration is stored; the lists are empty and nothing
+  happened. An application that provisions by hand reads this way every time.
+* **Grants are made to match, not replaced.** What the declaration asks for and already has is left alone,
+  so a re-apply that changes nothing reports nothing in `granted` or `revoked`, and a grant an operator made
+  by hand survives.
 
 Applying changes nothing about the running instances - the modification date is deliberately not stamped, so
 the manager does not read it as a new revision and cycle the pool. A declaration that cannot be applied
-throws rather than being half applied: one naming a resource that belongs to another application, or claiming
-one it does not own. During a *deploy* the same failure is only logged, because refusing there would stop a
+throws with HTTP 400 rather than being half applied: one naming a resource that belongs to another
+application, or using one that does not exist. During a *deploy* the same failure is only logged, because refusing there would stop a
 release over a JSON typo; asked for directly, it is an error.
 
 ## What ESS covers
@@ -1308,6 +1310,15 @@ ordering of the states - worth sorting on rather than deriving, so a client and 
 what is worse. `active: true` leaves out the series that are `OK`, which is what a status page wants.
 `NODATA` is its own state: a series that stopped reporting is a different problem from one reporting a
 figure nobody minds.
+
+A rule on a *rate* - a count per period - is judged on the empty periods too: a rate writes no row when
+nothing happened, and that absence is a zero rather than silence. So a rule on `instance-restarts` above 0
+fires on the period an instance died and clears on its own afterwards. That series is EAP's, labelled
+`application` with the application ID, and counts the instances that ended without being asked to -
+including one killed for its memory and not started again. A few gauges worth a rule of their own:
+`disk-used-percent` (labelled `path`), which fits volumes of any size where a byte threshold does not, and
+`database-replica-healthy` and `database-replica-lag-seconds` (labelled `member`), where `noDataAfterPeriods`
+turns a member that left the replica set entirely into `NODATA`.
 
 `listAlertHistory` is the shape of an incident rather than a graph - one entry per move between states,
 with the reading and the threshold that caused it. `threshold` is `null` for a move no threshold caused,
