@@ -235,6 +235,7 @@ counts them too.
 | --- | --- |
 | `listUsers`, `getUser`, `register`, `deleteUser` | users |
 | `changeUserId`, `changeEmail` | renaming a user, or giving them another address to log in with, as an administrator |
+| `copyUser`, `copyUserGroup` | a new user who stands where another stands; a group with another's members and grants |
 | `changePassword`, `resetPassword` | your own password, given the current one; or somebody else's, as an administrator |
 | `refreshSession` | a fresh token for a session that is still valid, for a process that outlives one |
 | `createAccessKey`, `listAccessKeys`, `deleteAccessKey` | the caller's own signing credentials |
@@ -252,6 +253,21 @@ counts them too.
 
 Several of these are administrator-only server-side; `session.isAdmin` says whether the logged-in
 user is one, though the server enforces it regardless.
+
+`listUsers`, `listUserGroups`, `listAccounts`, `listNamespaces` and `listRoles` take a `matchType` beside
+their `prefix` - `PREFIX` (the default), `ENDS_WITH`, `CONTAINS` or `REGEX`:
+
+```ts
+import { REGEX } from "euclid-ndk";
+
+const { items } = await session.listUsers({ prefix: "^svc-.*-eu$", matchType: REGEX });
+```
+
+`copyUser` brings the original's account, region, grants and group memberships, and leaves behind what is a
+way of *being* the original - access keys, a federated identity, sessions. The copy needs its own password
+and its own email, since an email is unique across users. `copyUserGroup` copies every member and grant;
+what it cannot copy is what a name means, so a copy of the administrators group makes nobody an
+administrator.
 
 ### Roles and grants
 
@@ -709,7 +725,7 @@ euclid-jdk send.
 
 | Method | Action |
 | --- | --- |
-| `createKey`, `listKeys`, `getKey`, `existsKey`, `setKeyDescription`, `addKeyTag`, `deleteKeyTag` | keys |
+| `createKey`, `listKeys`, `getKey`, `existsKey`, `setKeyDescription`, `addKeyTag`, `deleteKeyTag` | keys - `listKeys` and `listCertificates` take a `matchType` |
 | `revokeKey`, `deleteKey` | taking a key out of use, and out of existence |
 | `encrypt`, `decrypt` | using one |
 | `importCertificate`, `createCertificate`, `getCertificate`, `listCertificates`, `deleteCertificate` | the certificates a deployment serves |
@@ -1089,7 +1105,7 @@ release over a JSON typo; asked for directly, it is an error.
 
 | Method | Action |
 | --- | --- |
-| `createSecret`, `getSecret`, `existsSecret`, `listSecrets`, `deleteSecret` | secrets |
+| `createSecret`, `getSecret`, `existsSecret`, `listSecrets`, `deleteSecret` | secrets - `listSecrets` takes a `matchType` |
 | `rotateSecret`, `updateSecret` | replacing a value, a description, or the key it is under |
 | `addSecretTag`, `deleteSecretTag` | tags |
 | `metrics` | ESS's own metrics |
@@ -1127,6 +1143,7 @@ secret is moved off a key that is being retired.
 | Method | Action |
 | --- | --- |
 | `createRoute`, `createModuleRoute`, `createUploadRoute`, `updateRoute`, `getRoute`, `listRoutes`, `deleteRoute` | published paths |
+| `copyRoute`, `renameRoute` | a new route made from another with a few fields changed; another name for one |
 | `setRouteActive` | taking one out of service, and putting it back |
 | `listListeners` | the ports the gateway answers on, and whether it is answering |
 | `metrics` | EAG's own metrics |
@@ -1156,6 +1173,18 @@ empty namespace as *the empty namespace* rather than as "unspecified" - sending 
 to nothing. `setRouteActive` is how something stops being exposed in a hurry: the route stays exactly as it
 was and comes back the same, which deleting and recreating it would not guarantee.
 
+`timeout` is how long the gateway waits for a route's target, in seconds, up to `MAX_ROUTE_TIMEOUT` (an
+hour); `GATEWAY_DEFAULT_TIMEOUT`, zero, follows the gateway's own setting as that changes. The server refuses
+a value out of range rather than clamping it, and so does this client, before the round trip. On
+`updateRoute` a zero is sent rather than left out, since there it is the instruction to go back to the
+default.
+
+`copyRoute` applies its changes exactly as `updateRoute` does, so a copy is held to the same rules; without a
+`newRouteId` it keeps the source's, which works only into another `namespace`. `renameRoute` changes the name
+and the ERN made from it and nothing else, and is refused with 409 for a route an application's `euclid/`
+folder declares - rename it there and apply the application. `listRoutes(pathPrefix, matchType)` matches the
+path, literally unless `matchType` is `REGEX`.
+
 ### Upload routes
 
 A route with no backend: the gateway is the endpoint, and what it does with the body is write it into a
@@ -1166,9 +1195,12 @@ await eag.createUploadRoute("inbox", "/upload", bucketErn, {
   keyPrefix: "incoming/",             // prefixed to the key, which is otherwise the path below the route
   maxBytes: 100 * 1024 * 1024,        // 0, the default, accepts any size
   contentTypes: ["text/csv"],         // empty, the default, accepts any type
-  authentication: ROUTE_AUTH_EUCLID,
+  authentication: ROUTE_AUTH_EUCLID,  // the default; ROUTE_AUTH_NONE is refused
 });
 ```
+
+An upload route has to authenticate: one with `ROUTE_AUTH_NONE` would be a public write endpoint into
+somebody's bucket, so the server refuses it and this client defaults to `ROUTE_AUTH_EUCLID` instead.
 
 The difference from a proxy route is not which backend but **who reads the body**: a proxied request is
 buffered whole and handed on, while an upload is streamed into ESM in parts and never held in memory. That
@@ -1198,7 +1230,7 @@ HTTP listener and for an HTTPS one the server found none for.
 
 | Method | Action |
 | --- | --- |
-| `createServer`, `updateServer`, `getServer`, `listServers`, `deleteServer` | transfer servers |
+| `createServer`, `updateServer`, `getServer`, `listServers`, `deleteServer` | transfer servers - `listServers(prefix, matchType)` |
 | `startServer`, `stopServer` | putting one in service, and taking it out |
 | `metrics` | ETS's own metrics |
 | `call(action, payload)` | anything the server gained that this SDK has not wrapped yet |

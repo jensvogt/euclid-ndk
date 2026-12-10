@@ -64,6 +64,11 @@ export interface Route {
    * {@link import("../modules/eag.js").EuclidEag.setRouteActive}.
    */
   active: boolean;
+  /**
+   * How long the gateway waits for this route's target, in seconds. Zero follows the gateway's own
+   * configured default - see {@link import("../modules/eag.js").GATEWAY_DEFAULT_TIMEOUT}.
+   */
+  timeout: number;
   created: string;
   modified: string;
 }
@@ -154,6 +159,7 @@ export function toRoute(document: unknown): Route {
     upload: toRouteUpload(object(document)["upload"]),
     // Absent means serving, which is the server's default for a stored route.
     active: flag(document, "active", true),
+    timeout: number(document, "timeout"),
     created: text(document, "created"),
     modified: text(document, "modified"),
   };
