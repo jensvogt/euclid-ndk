@@ -48,6 +48,7 @@ export {
   isTokenValid,
   type CachedCredentials,
 } from "./credentials.js";
+export { CONTAINS, ENDS_WITH, MATCH_TYPES, PREFIX, REGEX, type MatchType, withMatch } from "./match.js";
 export {
   EVERY_NAMESPACE,
   PRIORITY_HIGH,
