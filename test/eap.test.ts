@@ -15,10 +15,13 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 
 import {
+  CONTAINS,
   EGRESS_ALL_SITES,
   EGRESS_RATE,
   Euclid,
   LOG_DEBUG,
+  PREFIX,
+  REGEX,
   RUNTIME_JAVA,
   RUNTIME_JAVA21,
   RUNTIME_JAVA25,
@@ -574,6 +577,18 @@ describe("running", () => {
 
     assert.deepEqual(await eap.listApplications(), applications);
     assert.deepEqual(gateway.last().json(), { prefix: "" });
+
+    // The default match type is left out, so the request is the one an older server understood;
+    // the other three travel, and a typo is refused before the round trip.
+    await eap.listApplications("order", PREFIX);
+    assert.deepEqual(gateway.last().json(), { prefix: "order" });
+    await eap.listApplications("-service$", REGEX);
+    assert.deepEqual(gateway.last().json(), { prefix: "-service$", matchType: "regex" });
+    await eap.listApplications("service", CONTAINS);
+    assert.deepEqual(gateway.last().json(), { prefix: "service", matchType: "contains" });
+    const sent = gateway.requests.length;
+    await assert.rejects(() => eap.listApplications("x", "glob" as never), RangeError);
+    assert.equal(gateway.requests.length, sent);
 
     await eap.deleteApplication("order-service");
     assert.deepEqual(gateway.last().json(), { applicationId: "order-service" });

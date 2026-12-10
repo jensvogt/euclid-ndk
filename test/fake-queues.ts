@@ -152,7 +152,14 @@ export class FakeQueues {
   }
 
   #listMessages(request: RecordedRequest): [number, unknown] {
-    const messages = this.on(String(request.json()["queueErn"] ?? ""));
+    const body = request.json();
+    const search = String(body["prefix"] ?? "");
+    // Only the two literal match types this fake needs; the server does all four.
+    const contains = body["matchType"] === "contains";
+    const messages = this.on(String(body["queueErn"] ?? "")).filter((message) => {
+      const text = String((message as { body?: unknown }).body ?? "");
+      return contains ? text.includes(search) : text.startsWith(search);
+    });
     return [200, { messages, total: messages.length }];
   }
 

@@ -15,7 +15,12 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 
 import {
+  CONTAINS,
+  COPY_RUNNING,
+  DELIMITER,
   Euclid,
+  NOTHING_LEFT,
+  REGEX,
   LIFECYCLE_ARCHIVED,
   LIFECYCLE_STANDARD,
   parseBucketEvent,
@@ -198,6 +203,82 @@ describe("buckets", () => {
     });
   });
 
+  it("counts by a match type, and leaves the default off the wire", async () => {
+    gateway.answer("esm", "count-objects", { ern: BUCKET, count: 4, source: "count" });
+
+    assert.equal(await esm.countObjects(BUCKET, { prefix: "^2026/q[34]/", matchType: REGEX }), 4);
+    assert.deepEqual(gateway.last().json(), {
+      ern: BUCKET,
+      prefix: "^2026/q[34]/",
+      includeDirectories: false,
+      matchType: "regex",
+    });
+
+    // PREFIX is what an older server already does, so it is not sent at all.
+    await esm.countObjects(BUCKET, { prefix: "2026/", matchType: "prefix" });
+    assert.equal("matchType" in gateway.last().json(), false);
+
+    // A typo is refused before the round trip rather than after it.
+    const sent = gateway.requests.length;
+    await assert.rejects(esm.countObjects(BUCKET, { prefix: "x", matchType: "glob" as never }), RangeError);
+    assert.equal(gateway.requests.length, sent);
+  });
+
+  it("counts buckets as the total of a one-row listing", async () => {
+    gateway.answer("esm", "list-buckets", { total: 42, buckets: [{ name: "reports" }] });
+
+    assert.equal(await esm.countBuckets({ prefix: "rep", matchType: CONTAINS, includeInternal: true }), 42);
+    assert.deepEqual(gateway.last().json(), {
+      prefix: "rep",
+      pageSize: 1,
+      pageIndex: 0,
+      sortColumn: "name",
+      sortDirection: "asc",
+      includeInternal: true,
+      matchType: "contains",
+    });
+  });
+
+  it("copies a bucket, and follows the job filling it", async () => {
+    gateway.answer(
+      "esm",
+      "copy-bucket",
+      { name: "reports-copy", ern: bucketErn("reports-copy"), jobId: "job-9", sourceObjects: 120, sourceSize: 4096 },
+      202,
+    );
+    gateway.answer("esm", "get-copy-job", {
+      jobId: "job-9",
+      sourceErn: BUCKET,
+      targetErn: bucketErn("reports-copy"),
+      state: "RUNNING",
+      copiedObjects: 60,
+      copiedSize: 2048,
+      linkedObjects: 58,
+      skippedObjects: 1,
+      lastKey: "2026/q2.pdf",
+      started: "2026-12-10T10:00:00Z",
+      modified: "2026-12-10T10:00:05Z",
+    });
+
+    const copy = await esm.copyBucket(BUCKET, "reports-copy");
+    assert.deepEqual(gateway.last().json(), { ern: BUCKET, newName: "reports-copy", notify: false });
+    assert.deepEqual(
+      [copy.ern, copy.jobId, copy.sourceObjects, copy.sourceSize],
+      [bucketErn("reports-copy"), "job-9", 120, 4096],
+    );
+
+    await esm.copyBucket(BUCKET, "reports-copy", { notify: true });
+    assert.equal(gateway.last().json()["notify"], true);
+
+    const job = await esm.getCopyJob("job-9");
+    assert.deepEqual(gateway.last().json(), { jobId: "job-9" });
+    assert.equal(job.state, COPY_RUNNING);
+    assert.deepEqual([job.copiedObjects, job.linkedObjects, job.skippedObjects], [60, 58, 1]);
+    assert.equal(job.lastKey, "2026/q2.pdf");
+    // Not sent while the job runs, and empty rather than undefined.
+    assert.deepEqual([job.finished, job.error], ["", ""]);
+  });
+
   it("tags, renames, purges and flags them", async () => {
     gateway.answer("esm", "add-bucket-tag", {});
     gateway.answer("esm", "set-bucket-tag", {});
@@ -207,6 +288,9 @@ describe("buckets", () => {
       ern: bucketErn("archive"),
       objects: 7,
       subscriptions: 1,
+      applications: 2,
+      grants: 3,
+      routes: 1,
     });
     gateway.answer("esm", "set-bucket-internal", { ern: BUCKET, name: "reports", internal: true });
     gateway.answer("esm", "purge-bucket", { ern: BUCKET, count: 7 });
@@ -220,6 +304,8 @@ describe("buckets", () => {
 
     const renamed = await esm.renameBucket(BUCKET, "archive");
     assert.deepEqual([renamed.ern, renamed.objects, renamed.subscriptions], [bucketErn("archive"), 7, 1]);
+    // What outside ESM named the bucket moved with it, and says so.
+    assert.deepEqual([renamed.applications, renamed.grants, renamed.routes], [2, 3, 1]);
 
     assert.equal((await esm.setBucketInternal(BUCKET)).internal, true);
     assert.deepEqual(gateway.last().json(), { ern: BUCKET, internal: true });
@@ -378,6 +464,64 @@ describe("objects", () => {
 
     assert.deepEqual(gateway.last().json(), { ern: BUCKET, prefix: "2026/", async: true });
     assert.deepEqual([result.objects, result.background, result.bucketName], [900, true, "reports"]);
+  });
+
+  it("lists one level, with the directories below it", async () => {
+    gateway.answer("esm", "list-objects", {
+      total: 1,
+      objects: [{ key: "2026/readme.txt", size: 12 }],
+      commonPrefixes: ["2026/q3/", "2026/q4/"],
+    });
+
+    const level = await esm.listObjects(BUCKET, { prefix: "2026/", delimiter: DELIMITER });
+
+    assert.equal(gateway.last().json()["delimiter"], "/");
+    assert.deepEqual(level.items.map((object) => object.key), ["2026/readme.txt"]);
+    assert.deepEqual(level.commonPrefixes, ["2026/q3/", "2026/q4/"]);
+  });
+
+  it("refuses a level the server would refuse, before asking", async () => {
+    const sent = gateway.requests.length;
+    await assert.rejects(esm.listObjects(BUCKET, { delimiter: "|" }), RangeError);
+    // A level is a path, so "2026" without its separator would name a different question.
+    await assert.rejects(esm.listObjects(BUCKET, { prefix: "2026", delimiter: DELIMITER }), RangeError);
+    await assert.rejects(
+      esm.listObjects(BUCKET, { prefix: "2026/", delimiter: DELIMITER, matchType: CONTAINS }),
+      RangeError,
+    );
+    assert.equal(gateway.requests.length, sent);
+  });
+
+  it("searches keys by a match type, and a subtree listing has no directories", async () => {
+    await esm.putObject(BUCKET, "2026/q3.pdf", Buffer.from("a report"));
+
+    const listed = await esm.listObjects(BUCKET, { prefix: "q3", matchType: CONTAINS });
+
+    assert.equal(gateway.last().json()["matchType"], "contains");
+    assert.equal("delimiter" in gateway.last().json(), false);
+    assert.deepEqual(listed.commonPrefixes, []);
+  });
+
+  it("says whether an object exists, and cannot-tell is not no", async () => {
+    gateway.answer("esm", "get-bucket", { bucket: { name: "reports", ern: BUCKET } });
+    gateway.answer("esm", "get-object-size", { size: 8 });
+    assert.equal(await esm.existsObject("reports", "q3.pdf"), true);
+    assert.deepEqual(gateway.last().json(), { bucketErn: "reports", key: "q3.pdf" });
+
+    gateway.answer("esm", "get-object-size", { error: "Object not found" }, 404);
+    assert.equal(await esm.existsObject("reports", "q4.pdf"), false);
+
+    // Still uploading: the record is there, the bytes are not.
+    gateway.answer("esm", "get-object-size", { error: "Upload not completed" }, 409);
+    assert.equal(await esm.existsObject("reports", "q5.pdf"), false);
+
+    // A bucket that is not there is not an answer about the key.
+    gateway.answer("esm", "get-bucket", { error: "Bucket not found" }, 404);
+    await assert.rejects(esm.existsObject("repotrs", "q3.pdf"), EuclidServiceError);
+
+    gateway.answer("esm", "get-bucket", { bucket: { name: "reports", ern: BUCKET } });
+    gateway.answer("esm", "get-object-size", { error: "boom" }, 500);
+    await assert.rejects(esm.existsObject("reports", "q3.pdf"), EuclidServiceError);
   });
 
   it("lists them as a page", async () => {
@@ -780,6 +924,41 @@ describe("verifying objects", () => {
     assert.deepEqual(gateway.last().json(), { bucketErn: BUCKET, afterKey: "reports/q3.pdf" });
     // Empty is the end of the bucket, which is what stops a caller looping.
     assert.equal(last.nextKey, "");
+  });
+
+  it("deletes the kinds asked for, and records a refusal rather than stopping", async () => {
+    const problem = (key: string, kind: string) => ({ key, ern: `${BUCKET}/${key}`, problem: kind });
+    gateway.answer("esm", "verify-objects", {
+      bucketErn: BUCKET,
+      scanned: 3,
+      checked: 3,
+      nextKey: "",
+      problems: [problem("a", "missing"), problem("b", "short"), problem("c", "empty")],
+    });
+    gateway.on("esm", "delete-object", (request) =>
+      request.json()["ern"] === `${BUCKET}/c` ? [409, { error: "object is locked" }] : [200, {}],
+    );
+
+    const result = await esm.verifyObjects(BUCKET, { deleteKinds: NOTHING_LEFT });
+
+    // Not sent: the deleting is this client's, through delete-object, as euclid-cli does it.
+    assert.equal("deleteKinds" in requestsFor("verify-objects")[0]!.json(), false);
+    assert.deepEqual(
+      requestsFor("delete-object").map((request) => request.json()["ern"]),
+      [`${BUCKET}/a`, `${BUCKET}/c`],
+    );
+    const [missing, short, empty] = result.problems;
+    assert.equal(missing?.deleted, true);
+    // A kind nobody asked for is left alone, and says nothing about deleting.
+    assert.equal(short?.deleted, undefined);
+    assert.equal(empty?.deleted, false);
+    assert.match(empty?.deleteError ?? "", /409/);
+  });
+
+  it("refuses an unknown kind before checking anything", async () => {
+    const sent = gateway.requests.length;
+    await assert.rejects(esm.verifyObjects(BUCKET, { deleteKinds: ["mising"] }), RangeError);
+    assert.equal(gateway.requests.length, sent);
   });
 });
 

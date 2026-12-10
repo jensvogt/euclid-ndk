@@ -209,12 +209,33 @@ Two, both narrow on purpose:
 For a process that outlives its token, set `session.tokenProvider` to something that re-reads the
 credentials file; the retry then has a fresh token to use.
 
+### Searching a listing
+
+Every listing that takes a `prefix` also takes a `matchType`, which says what the text is:
+
+```ts
+import { CONTAINS, REGEX } from "euclid-ndk";
+
+await session.eqs().listQueues({ prefix: "orders", matchType: CONTAINS });
+await session.eqs().listMessages(queueErn, { body: "order 17", matchType: CONTAINS });
+const count = await session.ens().countTopics({ prefix: "^audit-", matchType: REGEX });
+```
+
+`PREFIX` (the default), `ENDS_WITH` and `CONTAINS` take the text literally, so `a.b` does not also find
+`aXb`; `REGEX` reads it as MongoDB's (PCRE) dialect, unanchored unless it starts with `^` or ends with `$`.
+The server refuses an expression it cannot compile with a 400 rather than answering an empty page, which
+would read as "nothing matched". `total` on a page counts the matches. The default is left out of the
+request rather than sent, so a listing that asks for nothing new is the one an older server already
+understood. `countQueues` and `countTopics` are the total of a one-row listing, which is how `euclid-cli`
+counts them too.
+
 ## What EAM covers
 
 | Method | Action |
 | --- | --- |
 | `listUsers`, `getUser`, `register`, `deleteUser` | users |
 | `changeUserId`, `changeEmail` | renaming a user, or giving them another address to log in with, as an administrator |
+| `copyUser`, `copyUserGroup` | a new user who stands where another stands; a group with another's members and grants |
 | `changePassword`, `resetPassword` | your own password, given the current one; or somebody else's, as an administrator |
 | `refreshSession` | a fresh token for a session that is still valid, for a process that outlives one |
 | `createAccessKey`, `listAccessKeys`, `deleteAccessKey` | the caller's own signing credentials |
@@ -232,6 +253,21 @@ credentials file; the retry then has a fresh token to use.
 
 Several of these are administrator-only server-side; `session.isAdmin` says whether the logged-in
 user is one, though the server enforces it regardless.
+
+`listUsers`, `listUserGroups`, `listAccounts`, `listNamespaces` and `listRoles` take a `matchType` beside
+their `prefix` - `PREFIX` (the default), `ENDS_WITH`, `CONTAINS` or `REGEX`:
+
+```ts
+import { REGEX } from "euclid-ndk";
+
+const { items } = await session.listUsers({ prefix: "^svc-.*-eu$", matchType: REGEX });
+```
+
+`copyUser` brings the original's account, region, grants and group memberships, and leaves behind what is a
+way of *being* the original - access keys, a federated identity, sessions. The copy needs its own password
+and its own email, since an email is unique across users. `copyUserGroup` copies every member and grant;
+what it cannot copy is what a name means, so a copy of the administrators group makes nobody an
+administrator.
 
 ### Roles and grants
 
@@ -277,18 +313,20 @@ calls scopes the second one.
 
 | Method | Action |
 | --- | --- |
-| `createBucket`, `listBuckets`, `getBucketErn`, `existsBucket`, `getBucketSize`, `renameBucket`, `purgeBucket`, `deleteBucket` | buckets |
+| `createBucket`, `listBuckets`, `countBuckets`, `getBucketErn`, `existsBucket`, `getBucketSize`, `renameBucket`, `purgeBucket`, `deleteBucket` | buckets |
+| `copyBucket`, `getCopyJob` | a new bucket configured like another, filled in the background |
 | `addBucketTag`, `setBucketTag`, `deleteBucketTag` | bucket tags |
 | `enableEncryption`, `disableEncryption` | encryption at rest, under an EKM key |
 | `setBucketInternal` | whether a bucket is euclid's own plumbing, and so left out of a listing |
 | `setBucketPriority` | the priority the notifications this bucket sends are given |
-| `listObjects`, `copyObject`, `moveObject`, `renameObject`, `deleteObject`, `deleteObjects` | objects |
-| `countObjects`, `getObjectCount`, `getObjectSize` | how many there are, and how large one is |
+| `listObjects`, `copyObject`, `moveObject`, `renameObject`, `deleteObject`, `deleteObjects` | objects - the whole subtree, or one level with `delimiter: "/"` |
+| `existsObject` | whether an object is there - and a thrown error, not `false`, when that could not be told |
+| `countObjects`, `getObjectCount`, `getObjectSize` | how many there are, under a prefix or matching an expression; and how large one is |
 | `archiveObject`, `restoreObject` | moving one object's bytes into an archive, and bringing them back |
 | `getBucketLifecycle`, `setBucketLifecycle`, `deleteBucketLifecycle` | what a bucket archives on its own |
 | `stopBucket`, `startBucket` | holding a bucket's event notifications, and letting them go |
 | `setBucketVersioning`, `listObjectVersions` | keeping the object an upload replaces, and reading what it replaced |
-| `verifyObjects` | checking the files behind the records |
+| `verifyObjects` | checking the files behind the records, and deleting what lost them |
 | `touchObject` | re-announce objects already stored, for a listener that missed their events |
 | `addObjectAttribute`, `setObjectAttribute`, `listObjectAttributes`, `deleteObjectAttribute` | user-defined attributes |
 | `subscribe`, `listSubscriptions`, `unsubscribe`, `parseBucketEvent` | a bucket's events, into a queue or a topic |
@@ -317,6 +355,39 @@ something over an outage:
 ```ts
 if (!(await session.esm().existsBucket("reports"))) await session.esm().createBucket("reports");
 ```
+
+`existsObject(bucket, key)` answers the same three ways, and a bucket that is not there is the third
+rather than `false`: "no" about a mistyped bucket name would send a caller on to upload. An object still
+being uploaded counts as not there.
+
+`listBuckets`, `countBuckets`, `listObjects` and `countObjects` take a `matchType` beside the `prefix` -
+`PREFIX` (the default), `ENDS_WITH`, `CONTAINS` or `REGEX` - so a search is not only by what a name
+starts with:
+
+```ts
+import { CONTAINS, DELIMITER, REGEX } from "euclid-ndk";
+
+await esm.countObjects(bucketErn, { prefix: "^2026/q[34]/.*\\.pdf$", matchType: REGEX });
+await esm.listBuckets({ prefix: "reports", matchType: CONTAINS });
+const level = await esm.listObjects(bucketErn, { prefix: "2026/", delimiter: DELIMITER });
+level.commonPrefixes;   // ["2026/q3/", "2026/q4/"] - the "directories" one level down
+```
+
+A regular expression is MongoDB's (PCRE) and unanchored; one starting with `^` and a literal is narrowed
+by the key index, any other looks at every key in the bucket. `delimiter` lists one level instead of the
+subtree: the level has to end in `/`, and a match type other than `PREFIX` is refused, since a level is a
+path rather than a search. `countObjects` without a prefix is answered from the bucket's running totals
+rather than counted - one read instead of seconds on a bucket of millions.
+
+`copyBucket` answers at once with the new bucket and a job id: the bucket is created there and then, beside
+the source, with its key, versioning, lifecycle rules, priority and tags, and its objects follow in the
+background as a job any instance can resume. `getCopyJob` follows it. What is copied is what the source
+holds now - no versions, and archived objects skipped rather than restored - and an object costs no bytes
+where both buckets' files share a file system, being a hard link.
+
+`renameBucket` moves what outside ESM named the bucket as well - applications, grants and upload routes -
+and says how many of each. A bucket an application's `euclid/` folder declares is refused with 409 and
+renamed there instead, since the next apply would otherwise create the old one again, empty.
 
 ### Archiving
 
@@ -393,6 +464,21 @@ rather than reported, which is why `scanned`, `checked` and `skipped` are three 
 
 It pages by key, not by index, because a bucket being written to while it is checked would otherwise skip
 or repeat objects: pass the previous answer's `nextKey` as `afterKey` and stop when it comes back empty.
+
+What to do with an object reported is to delete it and have it sent again, and `deleteKinds` does that as
+the page comes in - through `deleteObject`, so counters, versions and events are what any delete gives:
+
+```ts
+import { NOTHING_LEFT } from "euclid-ndk";
+
+const page = await esm.verifyObjects(bucketErn, { deleteKinds: NOTHING_LEFT });   // empty and missing
+for (const problem of page.problems) if (problem.deleted === false) console.error(problem.deleteError);
+```
+
+`NOTHING_LEFT` is what `euclid-cli esm verify-objects --delete` takes by default; `PROBLEM_KINDS` is every
+kind. A delete the server refuses is recorded on its problem rather than thrown, so one refusal does not
+end a walk of the bucket, and an unknown kind is refused before anything is checked - a misspelt one
+would otherwise match nothing.
 
 ### Writing and reading bytes
 
@@ -495,13 +581,13 @@ sends it either way, because there an empty value is the instruction.
 
 | Method | Action |
 | --- | --- |
-| `createQueue`, `listQueues`, `getQueueErn`, `existsQueue`, `getQueueMetadata`, `purgeQueue`, `purgeAllQueues`, `deleteQueue` | queues |
+| `createQueue`, `listQueues`, `countQueues`, `getQueueErn`, `existsQueue`, `getQueueMetadata`, `purgeQueue`, `purgeAllQueues`, `deleteQueue` | queues |
 | `deleteQueue({ ifEmpty })`, `purgeQueue({ background })` | removing one only if nothing is using it; emptying a backlog without waiting |
 | `addQueueTag`, `setQueueTag`, `deleteQueueTag` | queue tags |
 | `stopQueue`, `startQueue`, `setQueueVisibility` | what a queue hands out, and for how long |
 | `setQueueDelay`, `setQueueMaxMessageLength`, `setQueueMaxRetries` | how long a send is held back, how large it may be, and how often it may be received |
 | `sendMessage`, `sendMessageBatch`, `receiveMessages`, `receiveAllMessages`, `deleteMessage`, `deleteMessageById` | messages |
-| `listMessages`, `getMessageCount`, `getMessageMetadata` | inspecting a queue without consuming it |
+| `listMessages`, `getMessageCount`, `getMessageMetadata` | inspecting a queue without consuming it - `listMessages` searching by body |
 | `getMessageAttribute`, `setMessageAttribute`, `setMessageVisibility`, `updateMessageBody` | one message at a time |
 | `redriveDlq` | moving a dead letter queue's messages back where they came from |
 | `asInternal`, `metrics` | euclid's own traffic, and EQS's own metrics |
@@ -577,7 +663,7 @@ instrumentation says so rather than leaving the server to guess from a rate.
 
 | Method | Action |
 | --- | --- |
-| `createTopic`, `listTopics`, `getTopicErn`, `existsTopic`, `getTopicMetadata`, `purgeTopic`, `purgeAllTopics`, `deleteTopic` | topics |
+| `createTopic`, `listTopics`, `countTopics`, `getTopicErn`, `existsTopic`, `getTopicMetadata`, `purgeTopic`, `purgeAllTopics`, `deleteTopic` | topics |
 | `addTopicTag`, `setTopicTag`, `deleteTopicTag` | topic tags |
 | `stopTopic`, `startTopic` | holding delivery, and handing over what was held |
 | `resendMessages` | handing what the topic still holds to its subscribers again |
@@ -689,7 +775,7 @@ euclid-jdk send.
 
 | Method | Action |
 | --- | --- |
-| `createKey`, `listKeys`, `getKey`, `existsKey`, `setKeyDescription`, `addKeyTag`, `deleteKeyTag` | keys |
+| `createKey`, `listKeys`, `getKey`, `existsKey`, `setKeyDescription`, `addKeyTag`, `deleteKeyTag` | keys - `listKeys` and `listCertificates` take a `matchType` |
 | `revokeKey`, `deleteKey` | taking a key out of use, and out of existence |
 | `encrypt`, `decrypt` | using one |
 | `importCertificate`, `createCertificate`, `getCertificate`, `listCertificates`, `deleteCertificate` | the certificates a deployment serves |
@@ -761,6 +847,24 @@ different answers and a caller should not have to tell them apart; `findItem` is
 `null` instead, and only for a 404. `query` is the lookup EKV is for - it addresses a partition by key -
 while `scan` reads the table, which is right for an export and wrong for a lookup.
 
+A scan can still be narrowed - by when an item was last written, and by one attribute of any name - and
+ordered by key or by `SCAN_BY_MODIFIED`:
+
+```ts
+const changed = await ekv.scan("sessions", {
+  modifiedFrom: "2026-12-04T00:00:00Z",
+  attributeName: "host",
+  attributeValue: "laptop",
+  sortColumn: SCAN_BY_MODIFIED,
+  sortDirection: "desc",
+});
+```
+
+The filters narrow what comes back, not what is read: the table is walked whatever they say, so they save
+bandwidth rather than work, and `total` stays the table's item count. An attribute named without an operator
+is compared with `SORT_EQ`; a filter the server would refuse - an operator with no attribute, `SORT_BETWEEN`
+without both bounds - throws before the request is sent.
+
 ## What EAP covers
 
 `session.eap()` answers with the application client. Every action is administrator-only server-side;
@@ -769,7 +873,7 @@ while `scan` reads the table, which is right for an export and wrong for a looku
 | Method | Action |
 | --- | --- |
 | `createApplication`, `updateApplication`, `copyApplication`, `redeployApplication`, `deleteApplication` | deploying |
-| `startApplication`, `stopApplication`, `restartApplication`, `rebalanceApplication`, `scaleApplication`, `listApplications`, `getApplication` | running |
+| `startApplication`, `stopApplication`, `restartApplication`, `rebalanceApplication`, `scaleApplication`, `listApplications`, `getApplication` | running - `listApplications(prefix, matchType)` matching the ID by prefix, suffix, substring or expression |
 | `applyInfrastructure`, `planInfrastructure` | making the installation match the application's own declaration, or seeing what that would do |
 | `listPlatforms`, `getPlatform`, `applyPlatform`, `planPlatform` | the shared infrastructure nobody's application owns |
 | `setApplicationLimits` | what one instance of an application may use |
@@ -1022,25 +1126,27 @@ is how a folder is checked before it is uploaded. It is a separate action rather
 deliberately: an older euclid ignores a field it does not know, so a flag sent to one would be applied for
 real, removals included, where an action it does not know it refuses.
 
-`prune: false` keeps what the declaration no longer names, turning a full reconcile into one that only
-adds. `adopted` is the fourth outcome beside created, updated and deleted: a resource the declaration
-names that already existed and is now recorded as this application's - nothing was made, and what was
-there is untouched.
+An apply creates what is missing with the settings the declaration names, brings what exists into line
+(`updated`, with what changed on each), adopts an untagged object of the right name (`adopted` - nothing was
+made, and what was there is untouched), and makes the access grants exactly the ones asked for.
 
 Three things to know before trusting one:
 
-* **The reconcile is full.** A resource this application created and the declaration no longer names is
-  *deleted*, with the messages or objects in it. That is why the call answers instead of just succeeding -
-  `deleted` names each one, so a removal nobody intended is visible rather than something to go looking for.
-* **`declared: false` is not a failure.** It means no declaration is stored; the four lists are empty and
-  nothing happened. An application that provisions by hand reads this way every time.
-* **`granted` and `revoked` repeat themselves.** Access roles are replaced wholesale rather than diffed, so
-  a re-apply that changes nothing still reports every `access-` role in both lists.
+* **Removal is only of what is empty.** A resource this application owned and the declaration no longer
+  names is deleted when it holds nothing; one with messages, items or objects in it is in `kept` with the
+  reason - `no longer declared, but it still holds 3 message(s)` - and stays owned, so the next apply offers
+  it again. A line removed from a file is not a decision to destroy what is in the queue. `prune: false`
+  keeps even the empty ones.
+* **`declared: false` is not a failure.** It means no declaration is stored; the lists are empty and nothing
+  happened. An application that provisions by hand reads this way every time.
+* **Grants are made to match, not replaced.** What the declaration asks for and already has is left alone,
+  so a re-apply that changes nothing reports nothing in `granted` or `revoked`, and a grant an operator made
+  by hand survives.
 
 Applying changes nothing about the running instances - the modification date is deliberately not stamped, so
 the manager does not read it as a new revision and cycle the pool. A declaration that cannot be applied
-throws rather than being half applied: one naming a resource that belongs to another application, or claiming
-one it does not own. During a *deploy* the same failure is only logged, because refusing there would stop a
+throws with HTTP 400 rather than being half applied: one naming a resource that belongs to another
+application, or using one that does not exist. During a *deploy* the same failure is only logged, because refusing there would stop a
 release over a JSON typo; asked for directly, it is an error.
 
 ## What ESS covers
@@ -1049,7 +1155,7 @@ release over a JSON typo; asked for directly, it is an error.
 
 | Method | Action |
 | --- | --- |
-| `createSecret`, `getSecret`, `existsSecret`, `listSecrets`, `deleteSecret` | secrets |
+| `createSecret`, `getSecret`, `existsSecret`, `listSecrets`, `deleteSecret` | secrets - `listSecrets` takes a `matchType` |
 | `rotateSecret`, `updateSecret` | replacing a value, a description, or the key it is under |
 | `addSecretTag`, `deleteSecretTag` | tags |
 | `metrics` | ESS's own metrics |
@@ -1087,6 +1193,7 @@ secret is moved off a key that is being retired.
 | Method | Action |
 | --- | --- |
 | `createRoute`, `createModuleRoute`, `createUploadRoute`, `updateRoute`, `getRoute`, `listRoutes`, `deleteRoute` | published paths |
+| `copyRoute`, `renameRoute` | a new route made from another with a few fields changed; another name for one |
 | `setRouteActive` | taking one out of service, and putting it back |
 | `listListeners` | the ports the gateway answers on, and whether it is answering |
 | `metrics` | EAG's own metrics |
@@ -1116,6 +1223,18 @@ empty namespace as *the empty namespace* rather than as "unspecified" - sending 
 to nothing. `setRouteActive` is how something stops being exposed in a hurry: the route stays exactly as it
 was and comes back the same, which deleting and recreating it would not guarantee.
 
+`timeout` is how long the gateway waits for a route's target, in seconds, up to `MAX_ROUTE_TIMEOUT` (an
+hour); `GATEWAY_DEFAULT_TIMEOUT`, zero, follows the gateway's own setting as that changes. The server refuses
+a value out of range rather than clamping it, and so does this client, before the round trip. On
+`updateRoute` a zero is sent rather than left out, since there it is the instruction to go back to the
+default.
+
+`copyRoute` applies its changes exactly as `updateRoute` does, so a copy is held to the same rules; without a
+`newRouteId` it keeps the source's, which works only into another `namespace`. `renameRoute` changes the name
+and the ERN made from it and nothing else, and is refused with 409 for a route an application's `euclid/`
+folder declares - rename it there and apply the application. `listRoutes(pathPrefix, matchType)` matches the
+path, literally unless `matchType` is `REGEX`.
+
 ### Upload routes
 
 A route with no backend: the gateway is the endpoint, and what it does with the body is write it into a
@@ -1126,9 +1245,12 @@ await eag.createUploadRoute("inbox", "/upload", bucketErn, {
   keyPrefix: "incoming/",             // prefixed to the key, which is otherwise the path below the route
   maxBytes: 100 * 1024 * 1024,        // 0, the default, accepts any size
   contentTypes: ["text/csv"],         // empty, the default, accepts any type
-  authentication: ROUTE_AUTH_EUCLID,
+  authentication: ROUTE_AUTH_EUCLID,  // the default; ROUTE_AUTH_NONE is refused
 });
 ```
+
+An upload route has to authenticate: one with `ROUTE_AUTH_NONE` would be a public write endpoint into
+somebody's bucket, so the server refuses it and this client defaults to `ROUTE_AUTH_EUCLID` instead.
 
 The difference from a proxy route is not which backend but **who reads the body**: a proxied request is
 buffered whole and handed on, while an upload is streamed into ESM in parts and never held in memory. That
@@ -1158,7 +1280,7 @@ HTTP listener and for an HTTPS one the server found none for.
 
 | Method | Action |
 | --- | --- |
-| `createServer`, `updateServer`, `getServer`, `listServers`, `deleteServer` | transfer servers |
+| `createServer`, `updateServer`, `getServer`, `listServers`, `deleteServer` | transfer servers - `listServers(prefix, matchType)` |
 | `startServer`, `stopServer` | putting one in service, and taking it out |
 | `metrics` | ETS's own metrics |
 | `call(action, payload)` | anything the server gained that this SDK has not wrapped yet |
@@ -1309,6 +1431,15 @@ what is worse. `active: true` leaves out the series that are `OK`, which is what
 `NODATA` is its own state: a series that stopped reporting is a different problem from one reporting a
 figure nobody minds.
 
+A rule on a *rate* - a count per period - is judged on the empty periods too: a rate writes no row when
+nothing happened, and that absence is a zero rather than silence. So a rule on `instance-restarts` above 0
+fires on the period an instance died and clears on its own afterwards. That series is EAP's, labelled
+`application` with the application ID, and counts the instances that ended without being asked to -
+including one killed for its memory and not started again. A few gauges worth a rule of their own:
+`disk-used-percent` (labelled `path`), which fits volumes of any size where a byte threshold does not, and
+`database-replica-healthy` and `database-replica-lag-seconds` (labelled `member`), where `noDataAfterPeriods`
+turns a member that left the replica set entirely into `NODATA`.
+
 `listAlertHistory` is the shape of an incident rather than a graph - one entry per move between states,
 with the reading and the threshold that caused it. `threshold` is `null` for a move no threshold caused,
 such as a series going quiet.
@@ -1443,8 +1574,8 @@ still succeeds.
 
 | Method | Action |
 | --- | --- |
-| `createZone`, `getZone`, `listZones`, `deleteZone` | the domains this account answers for |
-| `putRecord`, `listRecords`, `deleteRecord` | the records in them |
+| `createZone`, `getZone`, `listZones`, `updateZone`, `deleteZone` | the domains this account answers for |
+| `putRecord`, `updateRecord`, `listRecords`, `deleteRecord` | the records in them - a whole set, or part of one |
 | `getAnswer` | what EDS would answer a query with, without a DNS client |
 | `metrics` | EDS's own metrics |
 | `call(action, payload)` | anything the server gained that this SDK has not wrapped yet |
@@ -1467,6 +1598,14 @@ await eds.putRecord("example.com", ZONE_APEX, RECORD_MX, ["10 mail.example.com"]
 list, and one sending a single value where three were stored is left with one. An empty list is refused
 rather than read as a delete; `deleteRecord` is that, and needs the type, because a name usually holds
 more than one and a delete taking a name alone would remove more than whoever wrote it meant.
+
+`updateRecord` is the other way to change a set: it removes and adds single values, or changes the
+TTL, without resending the rest. Removals come first, so one call swaps an address - and is the only
+way to repoint a CNAME, which always has exactly one value. A value to remove has to be there, or
+nothing changes and the call is refused: a typo that removed nothing and reported success would leave
+the address somebody meant to take out still being served. `updateZone` changes a zone's TTL or
+description, only what it is given; its TTL of 0 is refused rather than read as the default, which is
+what 0 means to `createZone`.
 
 Names are completed with the zone: `www` in `example.com` becomes `www.example.com`, a qualified name
 outside the zone is refused rather than silently re-homed, and `ZONE_APEX` - or an empty name - is the

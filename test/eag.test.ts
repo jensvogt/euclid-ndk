@@ -14,9 +14,13 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 
 import {
+  CONTAINS,
   DEFAULT_UPLOAD_PART_SIZE,
   Euclid,
+  GATEWAY_DEFAULT_TIMEOUT,
+  MAX_ROUTE_TIMEOUT,
   PROTOCOL_HTTPS,
+  REGEX,
   ROUTE_AUTH_BASIC,
   ROUTE_AUTH_EUCLID,
   ROUTE_AUTH_NONE,
@@ -268,6 +272,72 @@ describe("routes", () => {
     assert.equal(route.authentication, "");
     // Absent means serving, which is the server's default for a stored route.
     assert.equal(route.active, true);
+    assert.equal(route.timeout, GATEWAY_DEFAULT_TIMEOUT);
+  });
+
+  it("searches routes by a match type, and leaves the default out", async () => {
+    gateway.answer("eag", "list-routes", { routes: [ROUTE] });
+
+    await eag.listRoutes("orders", CONTAINS);
+    assert.deepEqual(gateway.last().json(), { prefix: "orders", matchType: "contains" });
+
+    await eag.listRoutes("^/api/v[12]/", REGEX);
+    assert.deepEqual(gateway.last().json(), { prefix: "^/api/v[12]/", matchType: "regex" });
+
+    await assert.rejects(() => eag.listRoutes("x", "glob" as never), RangeError);
+  });
+
+  it("sends a route's timeout, and refuses one out of range", async () => {
+    gateway.answer("eag", "create-route", { ...ROUTE, timeout: 300 });
+    gateway.answer("eag", "update-route", ROUTE);
+
+    const route = await eag.createRoute("orders", "/api/orders", { applicationId: "order-service", timeout: 300 });
+    assert.equal(gateway.last().json()["timeout"], 300);
+    assert.equal(route.timeout, 300);
+
+    // Zero on an update is the instruction to go back to the gateway's default, so it has to travel.
+    await eag.updateRoute("orders", { timeout: GATEWAY_DEFAULT_TIMEOUT });
+    assert.deepEqual(gateway.last().json(), { routeId: "orders", timeout: 0 });
+
+    const requests = gateway.requests.length;
+    await assert.rejects(
+      () => eag.createRoute("orders", "/api/orders", { applicationId: "order-service", timeout: MAX_ROUTE_TIMEOUT + 1 }),
+      RangeError,
+    );
+    await assert.rejects(() => eag.updateRoute("orders", { timeout: -1 }), RangeError);
+    await assert.rejects(() => eag.updateRoute("orders", { timeout: 1.5 }), RangeError);
+    assert.equal(gateway.requests.length, requests);
+  });
+
+  it("copies a route with the changes it names", async () => {
+    gateway.answer("eag", "copy-route", { ...ROUTE, routeId: "orders-v2", path: "/api/v2/orders" });
+
+    const copy = await eag.copyRoute("orders", { newRouteId: "orders-v2", path: "/api/v2/orders", methods: ["GET"] });
+
+    assert.deepEqual(gateway.last().json(), {
+      routeId: "orders",
+      newRouteId: "orders-v2",
+      path: "/api/v2/orders",
+      methods: ["GET"],
+    });
+    assert.equal(copy.routeId, "orders-v2");
+
+    // Into another namespace under the same name: no newRouteId at all.
+    gateway.answer("eag", "copy-route", { ...ROUTE, namespace: "production" });
+    await eag.copyRoute("orders", { namespace: "production" });
+    assert.deepEqual(gateway.last().json(), { routeId: "orders", namespace: "production" });
+  });
+
+  it("renames a route, and refuses a rename that changes nothing", async () => {
+    gateway.answer("eag", "rename-route", { ...ROUTE, routeId: "purchase-orders" });
+
+    const route = await eag.renameRoute("orders", "purchase-orders");
+
+    assert.deepEqual(gateway.last().json(), { routeId: "orders", newRouteId: "purchase-orders" });
+    assert.equal(route.routeId, "purchase-orders");
+
+    await assert.rejects(() => eag.renameRoute("orders", ""), /newRouteId is required/);
+    await assert.rejects(() => eag.renameRoute("orders", "orders"), /current name/);
   });
 });
 
@@ -349,6 +419,23 @@ describe("upload routes", () => {
       maxBytes: 0,
       contentTypes: [],
     });
+  });
+
+  it("authenticates an upload route by default, and refuses one that would not", async () => {
+    gateway.answer("eag", "create-route", { ...ROUTE, type: "UPLOAD" });
+
+    await eag.createUploadRoute("inbox", "/upload", "ern:esm:bucket/inbox");
+    // EUCLID rather than NONE: the server refuses a public write endpoint into a bucket.
+    assert.equal(gateway.last().json()["authentication"], "EUCLID");
+
+    const requests = gateway.requests.length;
+    await assert.rejects(
+      () => eag.createUploadRoute("inbox", "/upload", "ern:esm:bucket/inbox", { authentication: ROUTE_AUTH_NONE }),
+      /must authenticate/,
+    );
+    await assert.rejects(() => eag.createUploadRoute("inbox", "/upload", "ern:esm:bucket/inbox", { partSize: 0 }), RangeError);
+    await assert.rejects(() => eag.createUploadRoute("inbox", "/upload", "ern:esm:bucket/inbox", { maxBytes: -1 }), RangeError);
+    assert.equal(gateway.requests.length, requests);
   });
 });
 

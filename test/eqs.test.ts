@@ -19,6 +19,8 @@ import {
   INSTALLATION_MAX_MESSAGE_LENGTH,
   MAX_QUEUE_DELAY,
   PRIORITY_HIGH,
+  CONTAINS,
+  REGEX,
   type EuclidEqs,
   type EuclidSession,
 } from "../src/index.js";
@@ -198,6 +200,18 @@ describe("queues", () => {
     });
     assert.equal(listed.total, 2);
     assert.deepEqual(listed.items.map((queue) => queue.name), ["orders", "euclid-delivery"]);
+
+    // A count is the total of a one-row listing, the way euclid-cli eqs get-queue-count asks.
+    assert.equal(await eqs.countQueues({ prefix: "^or", matchType: REGEX }), 2);
+    assert.deepEqual(gateway.last().json(), {
+      prefix: "^or",
+      matchType: "regex",
+      pageSize: 1,
+      pageIndex: 0,
+      sortColumn: "name",
+      sortDirection: "asc",
+      includeInternal: false,
+    });
     const queue = listed.items[0]!;
     assert.deepEqual([queue.available, queue.delayed, queue.invisible], [3, 1, 2]);
     assert.equal(queue.deadLetterQueueErn, queueErn("orders-dlq"));
@@ -454,6 +468,25 @@ describe("messages", () => {
     assert.deepEqual(listed.items.map((message) => message.body), ["body"]);
     // Still there to be received, which is the whole difference between listing and receiving.
     assert.equal((await eqs.getMessageCount(QUEUE)).available, 1);
+  });
+
+  it("searches them by body, sent as the prefix every listing names its search text", async () => {
+    await eqs.sendMessage(QUEUE, "order 17 shipped");
+    await eqs.sendMessage(QUEUE, "order 18 shipped");
+
+    const found = await eqs.listMessages(QUEUE, { body: "17", matchType: CONTAINS });
+
+    assert.deepEqual(gateway.last().json(), {
+      queueErn: QUEUE,
+      prefix: "17",
+      matchType: "contains",
+      pageSize: 10,
+      pageIndex: 0,
+      sortColumn: "created",
+      sortDirection: "asc",
+    });
+    assert.deepEqual([found.total, found.items.map((message) => message.body)], [1, ["order 17 shipped"]]);
+    await assert.rejects(eqs.listMessages(QUEUE, { body: "x", matchType: "glob" as never }), RangeError);
   });
 
   it("drains a queue in batches", async () => {

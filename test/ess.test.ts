@@ -187,6 +187,13 @@ describe("how ESS behaves", () => {
     assert.equal(session.ess(), ess);
   });
 
+  it("searches secrets by a match type", async () => {
+    gateway.answer("ess", "list-secrets", { secrets: [], total: 0 });
+
+    await ess.listSecrets({ prefix: "password", matchType: "endsWith" });
+    assert.equal(gateway.last().json()["matchType"], "endsWith");
+  });
+
   it("carries the server's reason for a secret that is not there", async () => {
     gateway.answer("ess", "get-secret", { error: "Secret not found: db-password" }, 404);
 
