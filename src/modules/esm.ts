@@ -40,6 +40,8 @@ import {
 } from "../dto/com.js";
 import {
   type BucketEvent,
+  type CopyBucketResult,
+  type CopyJob,
   type CreateBucketResult,
   type CreateDownloadResult,
   type CreateUploadResult,
@@ -63,7 +65,11 @@ import {
   type StoredObject,
   type TouchObjectResult,
   type Bucket,
+  type ObjectListing,
   toAbortUploadResult,
+  toCopyBucketResult,
+  toCopyJob,
+  toObjectListing,
   toBucket,
   toBucketEvent,
   toCreateBucketResult,
@@ -91,6 +97,7 @@ import {
 import { toPage, type Page } from "../dto/eam.js";
 import { EuclidServiceError } from "../errors.js";
 import type { Response } from "../http/client.js";
+import { PREFIX, withMatch, type MatchType } from "../match.js";
 import { listPayload, ModuleClient, type Bytes, type ListOptions } from "./base.js";
 import type { EuclidSession } from "./eam.js";
 
@@ -107,6 +114,49 @@ export const LIFECYCLE_ARCHIVED = "ARCHIVED";
 export const OBJECT_CREATED = "esm.object.created";
 export const OBJECT_UPDATED = "esm.object.updated";
 export const OBJECT_DELETED = "esm.object.deleted";
+
+/**
+ * The one delimiter {@link EuclidEsm.listObjects} accepts - the separator a key's parent path is cut
+ * at. Anything else is refused by the server.
+ */
+export const DELIMITER = "/";
+
+/**
+ * A bucket copy's states - see {@link EuclidEsm.getCopyJob}. `COPY_RUNNING` covers one waiting to be
+ * resumed after the instance working on it stopped: a job is not failed by an interruption, only by
+ * its target going away.
+ */
+export const COPY_RUNNING = "RUNNING";
+export const COPY_FINISHED = "FINISHED";
+export const COPY_FAILED = "FAILED";
+
+/** What an {@link import("../dto/esm.js").ObjectProblem}'s `problem` says: no file at all. */
+export const PROBLEM_MISSING = "missing";
+/** A file of no bytes, for an object that has some. */
+export const PROBLEM_EMPTY = "empty";
+/** Fewer bytes than the record says. */
+export const PROBLEM_SHORT = "short";
+/** More bytes than the record says. */
+export const PROBLEM_LONG = "long";
+/** An encrypted file whose header records a different length than the object does. */
+export const PROBLEM_MISMATCH = "mismatch";
+/** A file that could not be opened or read; `detail` says why. */
+export const PROBLEM_UNREADABLE = "unreadable";
+/** Every kind of problem {@link EuclidEsm.verifyObjects} reports. */
+export const PROBLEM_KINDS: readonly string[] = [
+  PROBLEM_MISSING,
+  PROBLEM_EMPTY,
+  PROBLEM_SHORT,
+  PROBLEM_LONG,
+  PROBLEM_MISMATCH,
+  PROBLEM_UNREADABLE,
+];
+/**
+ * The kinds with nothing left worth keeping - what `euclid-cli esm verify-objects --delete` deletes
+ * unless told otherwise. A short or long file is still some of the bytes, and whether that is worth
+ * more than nothing is the owner's call rather than a default's.
+ */
+export const NOTHING_LEFT: readonly string[] = [PROBLEM_EMPTY, PROBLEM_MISSING];
 
 /**
  * How much of a file goes into one part. Larger parts mean fewer round trips and more memory in
@@ -145,6 +195,29 @@ export interface ListBucketsOptions extends ListOptions {
 /** How an object listing is paged, and whether the directory markers are in it. */
 export interface ListObjectsOptions extends ListOptions {
   includeDirectories?: boolean;
+  /**
+   * {@link DELIMITER} to list one level rather than the whole subtree - see
+   * {@link EuclidEsm.listObjects}. Left out, or empty, for the subtree.
+   */
+  delimiter?: string;
+}
+
+/** Which buckets to count. Naming nothing counts every bucket the caller would see listed. */
+export interface CountBucketsOptions {
+  prefix?: string;
+  /** How `prefix` is matched - see {@link import("../match.js")}. */
+  matchType?: MatchType;
+  /** Count euclid's own buckets too. Only an administrator is answered; for anybody else it is dropped. */
+  includeInternal?: boolean;
+}
+
+/** How a bucket is copied - see {@link EuclidEsm.copyBucket}. */
+export interface CopyBucketOptions {
+  /**
+   * Raise an object-created event for each object placed, so subscriptions on the new bucket see the
+   * copy as uploads. Off by default: a copy of a million objects is a million events.
+   */
+  notify?: boolean;
 }
 
 /**
@@ -187,12 +260,24 @@ export interface VerifyObjectsOptions {
   afterKey?: string;
   /** 1 to 100000 objects; the server's own default is 10000. */
   limit?: number;
+  /**
+   * The problems to delete as the page comes in - any of {@link PROBLEM_KINDS}, and
+   * {@link NOTHING_LEFT} is what `euclid-cli esm verify-objects --delete` takes. Empty, the default,
+   * deletes nothing.
+   */
+  deleteKinds?: readonly string[];
 }
 
 /** What to narrow a count to. Naming neither counts the whole bucket, markers excluded. */
 export interface CountObjectsOptions {
-  /** Only count objects whose key starts with this. Matched literally, not as a glob. */
+  /** Only count objects whose key matches this - starts with it, unless `matchType` says otherwise. */
   prefix?: string;
+
+  /**
+   * How `prefix` is matched against the key - see {@link import("../match.js")}. Literal unless
+   * `REGEX`, so `a.b` does not count `aXb`.
+   */
+  matchType?: MatchType;
 
   /**
    * Count the zero-byte markers that stand for directories too. Off by default, which matches what
@@ -360,11 +445,26 @@ export class EuclidEsm extends ModuleClient {
    * One page of buckets, and how many exist in total.
    *
    * euclid's own buckets are left out unless `includeInternal` asks for them, so a listing shows what
-   * a person would recognise rather than the artifact bucket applications are deployed from.
+   * a person would recognise rather than the artifact bucket applications are deployed from. Only an
+   * administrator is answered that; for anybody else the ask is dropped.
+   *
+   * `matchType` says what `prefix` is - the start of the name, its end, any part of it or a regular
+   * expression; see {@link import("../match.js")}.
    */
   async listBuckets(options: ListBucketsOptions = {}): Promise<Page<Bucket>> {
     const payload = { ...listPayload(options, "name"), includeInternal: options.includeInternal ?? false };
     return toPage(await this.call("list-buckets", payload), "buckets", toBucket);
+  }
+
+  /**
+   * How many buckets there are, optionally only those whose name matches.
+   *
+   * The total of a one-row {@link listBuckets}, which is how `euclid-cli esm get-bucket-count`
+   * answers it too - the server has no count action for buckets, and a listing's total is counted
+   * under the same filter as its page.
+   */
+  async countBuckets(options: CountBucketsOptions = {}): Promise<number> {
+    return (await this.listBuckets({ ...options, pageSize: 1 })).total;
   }
 
   /**
@@ -420,13 +520,61 @@ export class EuclidEsm extends ModuleClient {
   }
 
   /**
-   * Renames a bucket, and with it every object and subscription that named the old one.
+   * Renames a bucket, and with it everything that named the old one.
    *
-   * The ERN changes too, and nothing answers to the old one afterwards, so the one in the result is
-   * what later calls have to use. Refused rather than merged when a bucket of the new name exists.
+   * The objects and subscriptions in ESM, and outside it the applications, grants and API gateway
+   * upload routes that named it by ERN - the result says how many of each. The ERN changes too, and
+   * nothing answers to the old one afterwards, so the one in the result is what later calls have to
+   * use.
+   *
+   * Refused with HTTP 409 when a bucket of the new name already exists, and when the bucket is
+   * declared by an application's `euclid/` folder: EAP finds it there by name, so renamed here the
+   * next apply would create the old one again, empty. It is renamed in the folder instead.
+   *
+   * A rename whose references could not all be moved is answered with HTTP 500 although the bucket
+   * itself *was* renamed - the message says so, and running it again finds nothing left under the old
+   * name in ESM.
    */
   async renameBucket(ern: string, newName: string): Promise<RenameBucketResult> {
     return toRenameBucketResult(await this.call("rename-bucket", { ern, newName }));
+  }
+
+  /**
+   * A new bucket configured like an existing one, and its objects copied into it.
+   *
+   * The bucket is created at once, beside the source in its namespace, with the source's encryption
+   * key, versioning, lifecycle rules, priority, tags and internal flag; the objects follow in the
+   * background, as a job any instance can resume - so the answer is HTTP 202 and a `jobId` for
+   * {@link getCopyJob}. The target's own counters move as the copy goes, so {@link getBucketSize} on
+   * it shows progress too. Two things are deliberately not carried over: a stopped source makes a
+   * started copy, since a copy that started out stopped would hold every event it raised until
+   * somebody noticed; and the tag saying which application declared the source, since the copy is the
+   * caller's.
+   *
+   * What is copied is what the source holds now, not how it came to hold it: no versions, and no
+   * archived objects - those are skipped rather than restored, and counted as skipped. A key already in
+   * the target is never overwritten. Where both buckets' files are on one file system an object costs
+   * no bytes, being a hard link to the source's file.
+   *
+   * Refused with HTTP 409 when a bucket of the new name already exists in the source's namespace, and
+   * when the source is encrypted under a key that can no longer encrypt - the copy could be created,
+   * but nothing could ever be written into it.
+   *
+   * @param ern the bucket to copy.
+   * @param newName the new bucket's name, in the source's account and namespace.
+   */
+  async copyBucket(ern: string, newName: string, options: CopyBucketOptions = {}): Promise<CopyBucketResult> {
+    return toCopyBucketResult(await this.call("copy-bucket", { ern, newName, notify: options.notify ?? false }));
+  }
+
+  /**
+   * How a bucket copy is getting on, or how it went - for a week after it finished.
+   *
+   * A job whose target is in another account, or which this caller may not see, is HTTP 404 like one
+   * that does not exist: a job id is not a credential.
+   */
+  async getCopyJob(jobId: string): Promise<CopyJob> {
+    return toCopyJob(await this.call("get-copy-job", { jobId }));
   }
 
   /**
@@ -532,14 +680,41 @@ export class EuclidEsm extends ModuleClient {
    *
    * Keys are opaque strings, so a bucket only has "directories" in the sense that keys share a prefix;
    * the markers for them are left out unless `includeDirectories` asks for them.
+   *
+   * Two different questions, and `delimiter` is which one is asked. Without it `prefix` is matched
+   * against every key and the answer is the whole subtree. With {@link DELIMITER} it names one level:
+   * the answer is the keys at that level, and what is below it comes back as `commonPrefixes` rather
+   * than as the keys inside. A level is a path, so it then has to end in `/` (or be empty, for the
+   * top), and `matchType` has to stay `PREFIX`.
+   *
+   * `matchType` says how `prefix` is matched against the key - see {@link import("../match.js")}. An
+   * expression starting with `^` and a literal is narrowed by the key index; any other looks at every
+   * key in the bucket, which is slow on a large one. `total` counts the matching keys.
+   *
+   * @throws {RangeError} for a delimiter other than `/`, a level not ending in it, or a level combined
+   *   with a match type - all three of which the server refuses too, and a refusal is cheaper here.
    */
-  async listObjects(bucketErn: string, options: ListObjectsOptions = {}): Promise<Page<EsmObject>> {
-    const payload = {
+  async listObjects(bucketErn: string, options: ListObjectsOptions = {}): Promise<ObjectListing> {
+    const delimiter = options.delimiter ?? "";
+    if (delimiter) {
+      if (delimiter !== DELIMITER) {
+        throw new RangeError(`delimiter must be "${DELIMITER}" - the separator a key's parent path is cut at`);
+      }
+      if (options.prefix && !options.prefix.endsWith(DELIMITER)) {
+        throw new RangeError(`with a delimiter, prefix names a level and must end in "${DELIMITER}"`);
+      }
+      if ((options.matchType ?? PREFIX) !== PREFIX) {
+        throw new RangeError("a level is a path, not a search: matchType must be PREFIX with a delimiter");
+      }
+    }
+    const payload: Record<string, unknown> = {
       bucketErn,
       ...listPayload(options, "name"),
       includeDirectories: options.includeDirectories ?? false,
     };
-    return toPage(await this.call("list-objects", payload), "objects", toEsmObject);
+    // Left out unless asked for, so a subtree listing is the request an older server understood.
+    if (delimiter) payload["delimiter"] = delimiter;
+    return toObjectListing(await this.call("list-objects", payload));
   }
 
   /**
@@ -559,25 +734,30 @@ export class EuclidEsm extends ModuleClient {
   }
 
   /**
-   * Counts a bucket's objects, exactly, optionally under a prefix.
+   * Counts a bucket's objects, optionally only those whose key matches.
    *
-   * This runs a query, so the figure is right at the moment of asking and costs what counting a
-   * bucket's objects costs - on a bucket of a million, not nothing. {@link getObjectCount} reads
-   * the stored running total instead. Ask this one when the answer has to be right or has to be
-   * about part of a bucket, and that one when it has to be cheap or is being polled.
+   * With a `prefix` this runs a query, so the figure is right at the moment of asking and costs what
+   * counting those objects costs - a regular expression that cannot use the key index looks at every
+   * key in the bucket. Without one it is the whole bucket, and the server answers from the bucket's
+   * own running totals instead of counting: one document read rather than seconds on a bucket of
+   * millions. Those totals are moved by every write and recounted on a schedule, so they are exact in
+   * practice.
    *
-   * `prefix` is matched literally rather than as a glob; a bucket has "directories" only in the
-   * sense that keys share a prefix. `includeDirectories` counts the zero-byte markers that stand
-   * for them, which a listing and the bucket's own stored figure both leave out.
+   * `matchType` says how `prefix` is matched - see {@link import("../match.js")}; it is literal
+   * unless `REGEX`, so `a.b` does not count `aXb`. Unlike {@link getObjectCount},
+   * `includeDirectories` counts the zero-byte markers that stand for "directories" here too.
    */
   async countObjects(bucketErn: string, options: CountObjectsOptions = {}): Promise<number> {
     return this.numberOf(
       "count-objects",
-      {
-        ern: bucketErn,
-        prefix: options.prefix ?? "",
-        includeDirectories: options.includeDirectories ?? false,
-      },
+      withMatch(
+        {
+          ern: bucketErn,
+          prefix: options.prefix ?? "",
+          includeDirectories: options.includeDirectories ?? false,
+        },
+        options.matchType,
+      ),
       "count",
     );
   }
@@ -668,9 +848,45 @@ export class EuclidEsm extends ModuleClient {
     return toTouchObjectResult(await this.call("touch-object", payload));
   }
 
-  /** How many bytes one object holds, by its ERN or by its bucket and key. */
+  /**
+   * How many bytes one object holds, without fetching it - by its ERN, or by its bucket (name or ERN)
+   * and key.
+   *
+   * An object whose upload has not completed is refused with HTTP 409 rather than answered: it has no
+   * final size yet.
+   */
   async getObjectSize(object: ObjectRef): Promise<number> {
     return this.numberOf("get-object-size", objectPayload(object), "size");
+  }
+
+  /**
+   * Whether an object exists, by bucket and key.
+   *
+   * The same three answers as {@link existsBucket}: `true`, `false`, or a {@link EuclidServiceError}
+   * when the question could not be answered. A bucket that is not there is that third answer rather
+   * than `false` - "no" about a mistyped bucket name would send a caller on to upload, or to report a
+   * file missing, on the strength of it. So the bucket is looked up first, which is what
+   * `euclid-cli esm exists-object` does too.
+   *
+   * The key is matched exactly. An object still being uploaded counts as not there: it has no bytes
+   * anybody can read yet, which is what a caller asking is almost always about.
+   *
+   * @param bucket the bucket's name or ERN.
+   * @throws {EuclidServiceError} if the question could not be answered - including HTTP 404 for the
+   *   bucket.
+   */
+  async existsObject(bucket: string, key: string): Promise<boolean> {
+    await this.getBucket(bucket);
+    try {
+      await this.getObjectSize({ bucketErn: bucket, key });
+    } catch (error) {
+      // 409: the record is there, the upload is not finished.
+      if (error instanceof EuclidServiceError && (error.status === 404 || error.status === 409)) {
+        return false;
+      }
+      throw error;
+    }
+    return true;
   }
 
   // -- archiving -------------------------------------------------------------------------------
@@ -829,14 +1045,43 @@ export class EuclidEsm extends ModuleClient {
    * otherwise skip or repeat objects: pass the previous answer's `nextKey` as `afterKey`, and stop when
    * it comes back empty.
    *
+   * What to do with an object reported here is to delete it and have it sent again - the bytes are
+   * gone. `deleteKinds` does that as the page comes in, through {@link deleteObject} one object at a
+   * time, so the bucket's counters, its versions and the delete event are what any other delete gives.
+   * Each problem of a kind asked for then says whether it was `deleted`; one the server refused is
+   * recorded on it as `deleteError` rather than thrown, so one refusal does not stop a walk of the
+   * bucket.
+   *
    * @param bucketErn the bucket to check
-   * @param options where to carry on from, and how many objects to take - 1 to 100000, default 10000
+   * @param options where to carry on from, how many objects to take - 1 to 100000, default 10000 -
+   *   and which problems to delete
+   * @throws {RangeError} for an unknown kind in `deleteKinds` - a misspelt one would match nothing,
+   *   and a walk of hours would end having deleted none of what it was meant to.
    */
   async verifyObjects(bucketErn: string, options: VerifyObjectsOptions = {}): Promise<VerifyObjectsResult> {
+    const kinds = new Set(options.deleteKinds ?? []);
+    const unknown = [...kinds].filter((kind) => !PROBLEM_KINDS.includes(kind));
+    if (unknown.length > 0) {
+      throw new RangeError(`unknown problem kinds ${unknown.join(", ")}; known: ${PROBLEM_KINDS.join(", ")}`);
+    }
     const payload: Record<string, unknown> = { bucketErn };
     if (options.afterKey) payload["afterKey"] = options.afterKey;
     if (options.limit !== undefined) payload["limit"] = options.limit;
-    return toVerifyObjectsResult(await this.call("verify-objects", payload));
+    const result = toVerifyObjectsResult(await this.call("verify-objects", payload));
+    for (const problem of result.problems) {
+      if (!kinds.has(problem.problem)) continue;
+      try {
+        await this.deleteObject(problem.ern);
+        problem.deleted = true;
+      } catch (error) {
+        // Only the server's refusals are recorded; a lost connection is not something the next
+        // object would fare better against.
+        if (!(error instanceof EuclidServiceError)) throw error;
+        problem.deleted = false;
+        problem.deleteError = error.message;
+      }
+    }
+    return result;
   }
 
   /** copy-object and move-object take the same request and differ only in whether the source survives. */

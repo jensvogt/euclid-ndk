@@ -313,18 +313,20 @@ calls scopes the second one.
 
 | Method | Action |
 | --- | --- |
-| `createBucket`, `listBuckets`, `getBucketErn`, `existsBucket`, `getBucketSize`, `renameBucket`, `purgeBucket`, `deleteBucket` | buckets |
+| `createBucket`, `listBuckets`, `countBuckets`, `getBucketErn`, `existsBucket`, `getBucketSize`, `renameBucket`, `purgeBucket`, `deleteBucket` | buckets |
+| `copyBucket`, `getCopyJob` | a new bucket configured like another, filled in the background |
 | `addBucketTag`, `setBucketTag`, `deleteBucketTag` | bucket tags |
 | `enableEncryption`, `disableEncryption` | encryption at rest, under an EKM key |
 | `setBucketInternal` | whether a bucket is euclid's own plumbing, and so left out of a listing |
 | `setBucketPriority` | the priority the notifications this bucket sends are given |
-| `listObjects`, `copyObject`, `moveObject`, `renameObject`, `deleteObject`, `deleteObjects` | objects |
-| `countObjects`, `getObjectCount`, `getObjectSize` | how many there are, and how large one is |
+| `listObjects`, `copyObject`, `moveObject`, `renameObject`, `deleteObject`, `deleteObjects` | objects - the whole subtree, or one level with `delimiter: "/"` |
+| `existsObject` | whether an object is there - and a thrown error, not `false`, when that could not be told |
+| `countObjects`, `getObjectCount`, `getObjectSize` | how many there are, under a prefix or matching an expression; and how large one is |
 | `archiveObject`, `restoreObject` | moving one object's bytes into an archive, and bringing them back |
 | `getBucketLifecycle`, `setBucketLifecycle`, `deleteBucketLifecycle` | what a bucket archives on its own |
 | `stopBucket`, `startBucket` | holding a bucket's event notifications, and letting them go |
 | `setBucketVersioning`, `listObjectVersions` | keeping the object an upload replaces, and reading what it replaced |
-| `verifyObjects` | checking the files behind the records |
+| `verifyObjects` | checking the files behind the records, and deleting what lost them |
 | `touchObject` | re-announce objects already stored, for a listener that missed their events |
 | `addObjectAttribute`, `setObjectAttribute`, `listObjectAttributes`, `deleteObjectAttribute` | user-defined attributes |
 | `subscribe`, `listSubscriptions`, `unsubscribe`, `parseBucketEvent` | a bucket's events, into a queue or a topic |
@@ -353,6 +355,39 @@ something over an outage:
 ```ts
 if (!(await session.esm().existsBucket("reports"))) await session.esm().createBucket("reports");
 ```
+
+`existsObject(bucket, key)` answers the same three ways, and a bucket that is not there is the third
+rather than `false`: "no" about a mistyped bucket name would send a caller on to upload. An object still
+being uploaded counts as not there.
+
+`listBuckets`, `countBuckets`, `listObjects` and `countObjects` take a `matchType` beside the `prefix` -
+`PREFIX` (the default), `ENDS_WITH`, `CONTAINS` or `REGEX` - so a search is not only by what a name
+starts with:
+
+```ts
+import { CONTAINS, DELIMITER, REGEX } from "euclid-ndk";
+
+await esm.countObjects(bucketErn, { prefix: "^2026/q[34]/.*\\.pdf$", matchType: REGEX });
+await esm.listBuckets({ prefix: "reports", matchType: CONTAINS });
+const level = await esm.listObjects(bucketErn, { prefix: "2026/", delimiter: DELIMITER });
+level.commonPrefixes;   // ["2026/q3/", "2026/q4/"] - the "directories" one level down
+```
+
+A regular expression is MongoDB's (PCRE) and unanchored; one starting with `^` and a literal is narrowed
+by the key index, any other looks at every key in the bucket. `delimiter` lists one level instead of the
+subtree: the level has to end in `/`, and a match type other than `PREFIX` is refused, since a level is a
+path rather than a search. `countObjects` without a prefix is answered from the bucket's running totals
+rather than counted - one read instead of seconds on a bucket of millions.
+
+`copyBucket` answers at once with the new bucket and a job id: the bucket is created there and then, beside
+the source, with its key, versioning, lifecycle rules, priority and tags, and its objects follow in the
+background as a job any instance can resume. `getCopyJob` follows it. What is copied is what the source
+holds now - no versions, and archived objects skipped rather than restored - and an object costs no bytes
+where both buckets' files share a file system, being a hard link.
+
+`renameBucket` moves what outside ESM named the bucket as well - applications, grants and upload routes -
+and says how many of each. A bucket an application's `euclid/` folder declares is refused with 409 and
+renamed there instead, since the next apply would otherwise create the old one again, empty.
 
 ### Archiving
 
@@ -429,6 +464,21 @@ rather than reported, which is why `scanned`, `checked` and `skipped` are three 
 
 It pages by key, not by index, because a bucket being written to while it is checked would otherwise skip
 or repeat objects: pass the previous answer's `nextKey` as `afterKey` and stop when it comes back empty.
+
+What to do with an object reported is to delete it and have it sent again, and `deleteKinds` does that as
+the page comes in - through `deleteObject`, so counters, versions and events are what any delete gives:
+
+```ts
+import { NOTHING_LEFT } from "euclid-ndk";
+
+const page = await esm.verifyObjects(bucketErn, { deleteKinds: NOTHING_LEFT });   // empty and missing
+for (const problem of page.problems) if (problem.deleted === false) console.error(problem.deleteError);
+```
+
+`NOTHING_LEFT` is what `euclid-cli esm verify-objects --delete` takes by default; `PROBLEM_KINDS` is every
+kind. A delete the server refuses is recorded on its problem rather than thrown, so one refusal does not
+end a walk of the bucket, and an unknown kind is refused before anything is checked - a misspelt one
+would otherwise match nothing.
 
 ### Writing and reading bytes
 
