@@ -429,6 +429,8 @@ export {
   type CreateZoneOptions,
   type ListRecordsOptions,
   type ListZonesOptions,
+  type UpdateRecordOptions,
+  type UpdateZoneOptions,
 } from "./modules/eds.js";
 export {
   EuclidEmm,

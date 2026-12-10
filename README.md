@@ -1443,8 +1443,8 @@ still succeeds.
 
 | Method | Action |
 | --- | --- |
-| `createZone`, `getZone`, `listZones`, `deleteZone` | the domains this account answers for |
-| `putRecord`, `listRecords`, `deleteRecord` | the records in them |
+| `createZone`, `getZone`, `listZones`, `updateZone`, `deleteZone` | the domains this account answers for |
+| `putRecord`, `updateRecord`, `listRecords`, `deleteRecord` | the records in them - a whole set, or part of one |
 | `getAnswer` | what EDS would answer a query with, without a DNS client |
 | `metrics` | EDS's own metrics |
 | `call(action, payload)` | anything the server gained that this SDK has not wrapped yet |
@@ -1467,6 +1467,14 @@ await eds.putRecord("example.com", ZONE_APEX, RECORD_MX, ["10 mail.example.com"]
 list, and one sending a single value where three were stored is left with one. An empty list is refused
 rather than read as a delete; `deleteRecord` is that, and needs the type, because a name usually holds
 more than one and a delete taking a name alone would remove more than whoever wrote it meant.
+
+`updateRecord` is the other way to change a set: it removes and adds single values, or changes the
+TTL, without resending the rest. Removals come first, so one call swaps an address - and is the only
+way to repoint a CNAME, which always has exactly one value. A value to remove has to be there, or
+nothing changes and the call is refused: a typo that removed nothing and reported success would leave
+the address somebody meant to take out still being served. `updateZone` changes a zone's TTL or
+description, only what it is given; its TTL of 0 is refused rather than read as the default, which is
+what 0 means to `createZone`.
 
 Names are completed with the zone: `www` in `example.com` becomes `www.example.com`, a qualified name
 outside the zone is refused rather than silently re-homed, and `ZONE_APEX` - or an empty name - is the
