@@ -281,6 +281,16 @@ export class EuclidEmo extends ModuleClient {
    * A rule only ever judges the raw tier. One on the hourly or daily rollup would be judging a figure
    * computed long after the fact, which is a report rather than an alert, and the server refuses it.
    *
+   * A rule on a rate - a count per period - is judged on the periods with nothing in them too: a rate writes
+   * no row when nothing happened, and that absence is a zero rather than silence. So a rule on
+   * `instance-restarts` above 0 fires on the period with a restart and clears on its own afterwards. That
+   * series is EAP's, labelled `application` with the application ID, and counts the instances that ended
+   * without being asked to - including one killed for its memory and not started again. Silence on a gauge
+   * is still `NODATA` once `noDataAfterPeriods` says so; `database-replica-healthy` and
+   * `database-replica-lag-seconds`, labelled `member`, are gauges written that way, so a replica set member
+   * that drops out entirely is noticed too. `disk-used-percent`, labelled `path`, is the gauge for one rule
+   * that fits volumes of any size.
+   *
    * @param ruleId the rule's own name, unique in the account: letters, digits, `-`, `_` and `.`
    * @param name the metric it judges
    * @param options the thresholds and everything else about it

@@ -14,6 +14,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 
 import {
+  CONTAINS,
   Euclid,
   MAX_PORT,
   PROTOCOL_FTP,
@@ -196,6 +197,9 @@ describe("transfer servers", () => {
 
     assert.deepEqual(await ets.listServers(), servers);
     assert.deepEqual(gateway.last().json(), { prefix: "" });
+
+    await ets.listServers("box", CONTAINS);
+    assert.deepEqual(gateway.last().json(), { prefix: "box", matchType: "contains" });
 
     const deleted = await ets.deleteServer("drop-box");
     assert.deepEqual(gateway.last().json(), { serverId: "drop-box" });

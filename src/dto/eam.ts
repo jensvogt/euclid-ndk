@@ -138,6 +138,29 @@ export interface MyAccounts {
   accounts: Account[];
 }
 
+/**
+ * The user a copy made, and how much of the original's standing came with them.
+ *
+ * `grants` is the grants copied to the new user and `groups` the user groups they were added to - the two
+ * things that make a user stand where another stands.
+ */
+export interface CopyUserResult {
+  user: User;
+  /** The user id of the original. */
+  copiedFrom: string;
+  grants: number;
+  groups: number;
+}
+
+/** The user group a copy made, members included, and how much of the original came with it. */
+export interface CopyUserGroupResult {
+  userGroup: UserGroup;
+  /** The name of the original. */
+  copiedFrom: string;
+  members: number;
+  grants: number;
+}
+
 /** One page of something, and how many exist in total. */
 export interface Page<T> {
   total: number;
@@ -233,6 +256,24 @@ export function toMyAccounts(document: unknown): MyAccounts {
     homeAccountId: text(document, "homeAccountId"),
     total: number(document, "total"),
     accounts: documents(document, "accounts").map(toAccount),
+  };
+}
+
+export function toCopyUserResult(document: unknown): CopyUserResult {
+  return {
+    user: toUser(object(document)["user"]),
+    copiedFrom: text(document, "copiedFrom"),
+    grants: number(document, "grants"),
+    groups: number(document, "groups"),
+  };
+}
+
+export function toCopyUserGroupResult(document: unknown): CopyUserGroupResult {
+  return {
+    userGroup: toUserGroup(object(document)["userGroup"]),
+    copiedFrom: text(document, "copiedFrom"),
+    members: number(document, "members"),
+    grants: number(document, "grants"),
   };
 }
 

@@ -25,6 +25,8 @@ import {
 import {
   type Account,
   type AccessKey,
+  type CopyUserGroupResult,
+  type CopyUserResult,
   type CreateAccessKeyResult,
   type MyAccounts,
   type Namespace,
@@ -33,6 +35,8 @@ import {
   type Page,
   toAccessKey,
   toAccount,
+  toCopyUserGroupResult,
+  toCopyUserResult,
   toCreateAccessKeyResult,
   toMyAccounts,
   toLoginResult,
@@ -686,6 +690,31 @@ export class EuclidSession {
     return toUser(((await this.call("change-email", { userId, email })) as { user?: unknown }).user);
   }
 
+  /**
+   * Makes a new user who stands where an existing one stands. Administrator only.
+   *
+   * The account, region and login switch come along, and so do the original's grants and group
+   * memberships - which is {@link register} plus every grant and group-add the original ever had, in one
+   * call, and why it is an administrator's. The id, password and email are the new user's own. Access
+   * keys, a federated identity and sessions stay with the original, since each of them is a way of
+   * *being* the original.
+   *
+   * Refused with HTTP 404 when there is no such user, and 409 when the new id or the email is already
+   * somebody's.
+   *
+   * @param email required, because an email is unique across users - the original's cannot be shared,
+   *   and an empty one collides with the next empty one.
+   * @throws {Error} if the password or email is empty, or the new id is the original's - each refused by
+   *   the server too.
+   */
+  async copyUser(userId: string, newUserId: string, password: string, email: string): Promise<CopyUserResult> {
+    if (!newUserId) throw new Error("newUserId is required");
+    if (!password) throw new Error("the new user needs a password of their own");
+    if (!email) throw new Error("the new user needs an email of their own: an email is unique across users");
+    if (userId === newUserId) throw new Error(`newUserId is the id of the user being copied: ${userId}`);
+    return toCopyUserResult(await this.call("copy-user", { userId, newUserId, password, email }));
+  }
+
   // -- passwords -------------------------------------------------------------------------------
   //
   // One server action ("change-password") behind two methods, because it does two things and which
@@ -821,6 +850,25 @@ export class EuclidSession {
   async createUserGroup(name: string, description = ""): Promise<UserGroup> {
     const response = await this.call("create-user-group", { name, description });
     return toUserGroup((response as { userGroup?: unknown }).userGroup);
+  }
+
+  /**
+   * Makes a new user group that is everything an existing one is. Administrator only.
+   *
+   * Every member and every grant of the original comes along. What does not is what a *name* means: a
+   * copy of the administrators group has its members and grants, and makes nobody an administrator,
+   * because administrator status is membership of the group called that.
+   *
+   * Refused with HTTP 404 when there is no such group, and 409 when the new name is taken.
+   *
+   * @param nameOrErn the group to copy, by name or by ERN.
+   * @param newName a name, not an ERN - the ERN is made from it.
+   * @throws {Error} if `newName` is empty or an ERN.
+   */
+  async copyUserGroup(nameOrErn: string, newName: string): Promise<CopyUserGroupResult> {
+    if (!newName) throw new Error("newName is required");
+    if (newName.startsWith("ern:")) throw new Error("newName is a name, not an ERN - the ERN is built from it");
+    return toCopyUserGroupResult(await this.call("copy-user-group", { name: nameOrErn, newName }));
   }
 
   /** One page of user groups, and how many exist in total. */

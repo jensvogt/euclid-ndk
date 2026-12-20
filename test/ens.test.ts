@@ -21,6 +21,7 @@ import {
   QUEUE as QUEUE_TYPE,
   TOPIC_RUNNING,
   TOPIC_STOPPED,
+  ENDS_WITH,
   type EuclidEns,
   type EuclidSession,
 } from "../src/index.js";
@@ -123,6 +124,17 @@ describe("topics", () => {
     });
     assert.equal(listed.total, 2);
     assert.deepEqual(listed.items.map((topic) => topic.name), ["order-events", "audit"]);
+
+    // A count is the total of a one-row listing, the way euclid-cli ens get-topic-count asks.
+    assert.equal(await ens.countTopics({ prefix: "events", matchType: ENDS_WITH }), 2);
+    assert.deepEqual(gateway.last().json(), {
+      prefix: "events",
+      matchType: "endsWith",
+      pageSize: 1,
+      pageIndex: 0,
+      sortColumn: "name",
+      sortDirection: "asc",
+    });
     assert.deepEqual(listed.items[0]?.tags, { team: "sales" });
     assert.equal(listed.items[0]?.messages, 12);
     // A listed topic says whether it is delivering and how long it keeps what it is given.

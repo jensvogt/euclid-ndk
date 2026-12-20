@@ -57,6 +57,7 @@ import {
 import { EuclidServiceError } from "../errors.js";
 import type { EuclidHttpClient } from "../http/client.js";
 import { listPayload, ModuleClient, pagePayload, type ListOptions, type PageOptions } from "./base.js";
+import { type MatchType, withMatch } from "../match.js";
 import type { EuclidSession } from "./eam.js";
 
 export const TARGET = "eqs";
@@ -143,6 +144,14 @@ export interface CreateQueueOptions {
 /** How a queue listing is paged, and whether euclid's own queues are in it. */
 export interface ListQueuesOptions extends ListOptions {
   includeInternal?: boolean;
+}
+
+/** How a queue's messages are paged, and which bodies they are narrowed to. */
+export interface ListMessagesOptions extends PageOptions {
+  /** Only the messages whose body matches this text; empty or absent lists them all. */
+  body?: string;
+  /** How `body` is matched - a prefix by default. See {@link import("../match.js")}. */
+  matchType?: MatchType;
 }
 
 /**
@@ -259,11 +268,24 @@ export class EuclidEqs extends ModuleClient {
    *
    * euclid's own queues - the delivery queue behind a bucket listener, say - are left out unless
    * `includeInternal` asks for them, so a listing shows what a person would recognise. A component
-   * looking for the queues it created has to ask.
+   * looking for the queues it created has to ask, and only an administrator is answered: for anybody
+   * else the ask is dropped rather than refused.
+   *
+   * `prefix` is read as `matchType` says - see {@link import("../match.js")}.
    */
   async listQueues(options: ListQueuesOptions = {}): Promise<Page<Queue>> {
     const payload = { ...listPayload(options, "name"), includeInternal: options.includeInternal ?? false };
     return toPage(await this.call("list-queues", payload), "queues", toQueue);
+  }
+
+  /**
+   * How many queues there are, optionally only those whose name matches.
+   *
+   * The total of a one-row {@link listQueues}, which is how `euclid-cli eqs get-queue-count` answers it
+   * too - there is no counting action of its own - so `includeInternal` follows the same rule here.
+   */
+  async countQueues(options: Omit<ListQueuesOptions, keyof PageOptions> = {}): Promise<number> {
+    return (await this.listQueues({ ...options, pageSize: 1, pageIndex: 0 })).total;
   }
 
   /** The ERN of the queue of this name, in the session's account and namespace. */
@@ -608,9 +630,16 @@ export class EuclidEqs extends ModuleClient {
    * A read rather than a lease: nothing here becomes invisible, nothing counts as a delivery, and
    * nothing can be deleted by receipt handle afterwards. It is how a queue is inspected, not how it is
    * consumed.
+   *
+   * `body` narrows it to the messages whose body matches, as `matchType` says - `CONTAINS` is
+   * usually the one wanted, the default being a prefix. Every message of the queue is looked at, so a
+   * search is slow on a large one, and `total` counts the matches rather than the queue.
    */
-  async listMessages(queueErn: string, options: PageOptions = {}): Promise<Page<QueueMessage>> {
-    const payload = { queueErn, ...pagePayload(options, "created") };
+  async listMessages(queueErn: string, options: ListMessagesOptions = {}): Promise<Page<QueueMessage>> {
+    const payload: Record<string, unknown> = { queueErn, ...pagePayload(options, "created") };
+    // Sent as "prefix", the search text's name in every other list request.
+    if (options.body) payload.prefix = options.body;
+    withMatch(payload, options.matchType);
     return toPage(await this.call("list-messages", payload), "messages", toQueueMessage);
   }
 

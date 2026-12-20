@@ -234,6 +234,16 @@ describe("using a key", () => {
     assert.deepEqual(await ekm.decrypt("key-1", sealed), Buffer.from("account 4711", "utf8"));
   });
 
+  it("searches keys and certificates by a match type", async () => {
+    gateway.answer("ekm", "list-keys", { keys: [], total: 0 });
+    gateway.answer("ekm", "list-certificates", { certificates: [], total: 0 });
+
+    await ekm.listKeys({ prefix: "^orders-", matchType: "regex" });
+    assert.equal(gateway.last().json()["matchType"], "regex");
+    await ekm.listCertificates({ prefix: "gateway", matchType: "contains" });
+    assert.equal(gateway.last().json()["matchType"], "contains");
+  });
+
   it("presents the token for the byte actions and signs the rest", async () => {
     gateway.answer("ekm", "list-keys", { keys: [], total: 0 });
 

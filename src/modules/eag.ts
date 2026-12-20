@@ -39,6 +39,7 @@ import {
   type Route,
   type RouteCount,
 } from "../dto/eag.js";
+import { withMatch, type MatchType } from "../match.js";
 import { ModuleClient } from "./base.js";
 import type { EuclidSession } from "./eam.js";
 
@@ -67,25 +68,17 @@ export const ROUTE_PROXY = "PROXY";
 export const ROUTE_UPLOAD = "UPLOAD";
 
 /**
- * The longest a route may wait for its backend, in seconds, and what the server refuses anything above.
- *
- * Zero - the default - follows the gateway's own. A request that takes longer than an hour is a job
- * rather than a request: it ties up a connection to the caller and one to the instance for all of it,
- * and is better started asynchronously and polled for.
+ * The longest a route may wait for its target, in seconds - one hour. Past that a request is a job rather
+ * than a request: it ties up a connection to the caller and one to the instance for the whole of it, and is
+ * better started asynchronously and polled for.
  */
 export const MAX_ROUTE_TIMEOUT = 3600;
 
 /**
- * How a listing's or a count's `prefix` is matched against a route's ID.
- *
- * {@link MATCH_PREFIX} is what an absent one means, and what every listing did before the field
- * existed. Everything but {@link MATCH_REGEX} is matched literally - the text is quoted before it
- * reaches the database - so a search for `a.b` does not also find `aXb`.
+ * What a route's timeout of zero means - the gateway's own configured default, followed as that changes
+ * rather than frozen at whatever it says today.
  */
-export const MATCH_PREFIX = "prefix";
-export const MATCH_ENDS_WITH = "endsWith";
-export const MATCH_CONTAINS = "contains";
-export const MATCH_REGEX = "regex";
+export const GATEWAY_DEFAULT_TIMEOUT = 0;
 
 /** What a listener speaks, as {@link import("../dto/eag.js").Listener} reports it. */
 export const PROTOCOL_HTTP = "http";
@@ -109,21 +102,6 @@ export interface CreateRouteOptions {
   /** Whether the gateway serves it from the start. */
   active?: boolean;
   /**
-   * The addresses and CIDR networks that may reach it - `["10.0.0.0/8", "192.0.2.7"]`.
-   *
-   * **Empty, the default, means every address.** A route is open until somebody restricts it, which is
-   * why {@link EuclidEag.removeAllowedSource} refuses to remove the last entry without being told to.
-   */
-  allowedSources?: readonly string[];
-  /**
-   * How long to wait for the backend, in seconds; 0 follows the gateway's own default, and
-   * {@link MAX_ROUTE_TIMEOUT} is the most it may be.
-   *
-   * Refused rather than clamped when it is out of range or not a whole number - a route cut off sooner
-   * than its author was told is worse than a rejected configuration.
-   */
-  timeout?: number;
-  /**
    * The namespace requests carried by this route act in. Left empty, the session's own - which is almost
    * always what is meant, and nameable because it is not always: a route published for one namespace should
    * not act in another just because an administrator of the first happened to configure it.
@@ -131,6 +109,20 @@ export interface CreateRouteOptions {
   namespace?: string;
   /** Likewise, defaulting to the session's. */
   region?: string;
+  /**
+   * How long to wait for this route's target, in seconds, up to {@link MAX_ROUTE_TIMEOUT}.
+   * {@link GATEWAY_DEFAULT_TIMEOUT}, the default, follows the gateway's own setting as that changes. The
+   * server refuses a value out of range rather than clamping it - a route cut off sooner than its author was
+   * told is worse than a refused create.
+   */
+  timeout?: number;
+  /**
+   * The addresses and CIDR networks that may reach it - `["10.0.0.0/8", "192.0.2.7"]`.
+   *
+   * **Empty, the default, means every address.** A route is open until somebody restricts it, which is why
+   * {@link EuclidEag.removeAllowedSource} will not remove the last entry without being told to.
+   */
+  allowedSources?: readonly string[];
 }
 
 /** How much a part of a streamed upload is, unless the route says otherwise. */
@@ -191,24 +183,29 @@ export interface UpdateRouteChanges {
   maxBytes?: number;
   partSize?: number;
   contentTypes?: readonly string[];
-  /** Replaces the whole list; `[]` opens the route to every address again. */
-  allowedSources?: readonly string[];
-  /** Seconds, 0 for the gateway's default, up to {@link MAX_ROUTE_TIMEOUT}. */
-  timeout?: number;
   namespace?: string;
   region?: string;
+  /**
+   * Sent even as zero, because here zero is the instruction to go back to the gateway's default rather than
+   * "nothing to say" - see {@link CreateRouteOptions.timeout}.
+   */
+  timeout?: number;
+  /**
+   * Replaces the whole list of addresses that may reach the route. `[]` is a value here, not an omission:
+   * it opens the route to every address again.
+   */
+  allowedSources?: readonly string[];
 }
 
 /**
- * What a copy differs from its source in.
- *
- * Anything an update takes, plus the copy's own ID. Nothing named here is taken from the source, and
- * everything not named is.
+ * What a copy changes on the way - {@link UpdateRouteChanges}, applied exactly as an update applies them
+ * and held to the same rules, plus the copy's own name.
  */
 export interface CopyRouteChanges extends UpdateRouteChanges {
   /**
-   * The copy's route ID. The source's own unless given, which is what a copy into another namespace
-   * usually wants - a route ID is only unique within one.
+   * The copy's route ID. Left out, it keeps the source's, which works only together with another
+   * `namespace`: a route ID is unique within a namespace, so a copy into the same one under the same name
+   * is refused with HTTP 409.
    */
   newRouteId?: string;
 }
@@ -228,10 +225,10 @@ const UPDATABLE = [
   "maxBytes",
   "partSize",
   "contentTypes",
-  "allowedSources",
-  "timeout",
   "namespace",
   "region",
+  "timeout",
+  "allowedSources",
 ] as const satisfies readonly (keyof UpdateRouteChanges)[];
 
 /**
@@ -240,17 +237,24 @@ const UPDATABLE = [
  * Built by {@link EuclidSession.eag} rather than directly, so that it shares that session's identity,
  * namespace and connection settings - and follows them as they change.
  */
-/**
- * The two route fields that are left out of a request entirely unless they were named.
- *
- * An absent `allowedSources` leaves a route open to every address and an absent `timeout` follows the
- * gateway's own default, so sending either as an empty value would be saying something the caller did
- * not say.
- */
-function sourcesAndTimeout(options: { allowedSources?: readonly string[]; timeout?: number }): Record<string, unknown> {
-  const payload: Record<string, unknown> = {};
-  if (options.allowedSources !== undefined) payload["allowedSources"] = [...options.allowedSources];
-  if (options.timeout !== undefined) payload["timeout"] = options.timeout;
+/** Refuses a timeout the server would refuse, before the round trip. */
+function checkTimeout(timeout: number | undefined): void {
+  if (timeout === undefined) return;
+  if (!Number.isInteger(timeout) || timeout < 0 || timeout > MAX_ROUTE_TIMEOUT) {
+    throw new RangeError(
+      `timeout must be a whole number of seconds from 0 to ${MAX_ROUTE_TIMEOUT}, 0 being the gateway's default`,
+    );
+  }
+}
+
+/** The fields an update or a copy names, each sent only when it was given. */
+function routeChanges(payload: Record<string, unknown>, changes: UpdateRouteChanges): Record<string, unknown> {
+  checkTimeout(changes.timeout);
+  for (const field of UPDATABLE) {
+    const value = changes[field];
+    if (value === undefined) continue;
+    payload[field] = field === "methods" || field === "contentTypes" ? [...(value as Iterable<string>)] : value;
+  }
   return payload;
 }
 
@@ -286,6 +290,7 @@ export class EuclidEag extends ModuleClient {
     if (moduleTarget && !options.moduleAction) {
       throw new Error("moduleAction is required when a moduleTarget is named");
     }
+    checkTimeout(options.timeout);
 
     const payload: Record<string, unknown> = {
       routeId,
@@ -293,7 +298,6 @@ export class EuclidEag extends ModuleClient {
       methods: [...(options.methods ?? [])],
       authentication: options.authentication ?? ROUTE_AUTH_NONE,
       active: options.active ?? true,
-      ...sourcesAndTimeout(options),
     };
     // Only when the caller named one: the server reads an empty string as the empty namespace rather than
     // as "unspecified", so sending one would scope the route to nothing.
@@ -304,6 +308,10 @@ export class EuclidEag extends ModuleClient {
     }
     if (options.namespace) payload["namespace"] = options.namespace;
     if (options.region) payload["region"] = options.region;
+    if (options.timeout) payload["timeout"] = options.timeout;
+    // Left out unless named: an absent list leaves the route open to every address, so sending an
+    // empty one would be saying something the caller did not say.
+    if (options.allowedSources !== undefined) payload["allowedSources"] = [...options.allowedSources];
     return toRoute(await this.call("create-route", payload));
   }
 
@@ -345,7 +353,11 @@ export class EuclidEag extends ModuleClient {
    * @param path the path prefix it publishes; it has to start with `/`
    * @param bucketErn the bucket to write into, by ERN - it has to exist already, since a route to a bucket
    *   that is not there accepts a whole upload before discovering it has nowhere to put it
-   * @param options the limits and the key prefix
+   * @param options the limits and the key prefix. `authentication` defaults to {@link ROUTE_AUTH_EUCLID}
+   *   and cannot be {@link ROUTE_AUTH_NONE}: that would be a public write endpoint into somebody's bucket, and
+   *   the server refuses it rather than defaulting to it
+   * @throws {Error} for {@link ROUTE_AUTH_NONE}, a part size that is not positive, a negative `maxBytes` or a
+   *   timeout out of range - each refused by the server too
    */
   async createUploadRoute(
     routeId: string,
@@ -353,37 +365,83 @@ export class EuclidEag extends ModuleClient {
     bucketErn: string,
     options: CreateUploadRouteOptions = {},
   ): Promise<Route> {
+    const authentication = options.authentication ?? ROUTE_AUTH_EUCLID;
+    if (authentication === ROUTE_AUTH_NONE) {
+      throw new Error("an upload route must authenticate: use ROUTE_AUTH_EUCLID or ROUTE_AUTH_BASIC");
+    }
+    const partSize = options.partSize ?? DEFAULT_UPLOAD_PART_SIZE;
+    if (partSize <= 0) throw new RangeError("partSize must be greater than zero");
+    if ((options.maxBytes ?? 0) < 0) throw new RangeError("maxBytes cannot be negative; 0 means no limit");
+    checkTimeout(options.timeout);
     const payload: Record<string, unknown> = {
       routeId,
       path,
       type: ROUTE_UPLOAD,
       bucket: bucketErn,
       methods: [...(options.methods ?? [])],
-      authentication: options.authentication ?? ROUTE_AUTH_NONE,
+      authentication,
       active: options.active ?? true,
-      ...sourcesAndTimeout(options),
       keyPrefix: options.keyPrefix ?? "",
       maxBytes: options.maxBytes ?? 0,
-      partSize: options.partSize ?? DEFAULT_UPLOAD_PART_SIZE,
+      partSize,
       contentTypes: [...(options.contentTypes ?? [])],
     };
     if (options.namespace) payload["namespace"] = options.namespace;
     if (options.region) payload["region"] = options.region;
+    if (options.timeout) payload["timeout"] = options.timeout;
+    // Left out unless named: an absent list leaves the route open to every address, so sending an
+    // empty one would be saying something the caller did not say.
+    if (options.allowedSources !== undefined) payload["allowedSources"] = [...options.allowedSources];
     return toRoute(await this.call("create-route", payload));
   }
 
   /**
    * Changes a route that already exists. Only what `changes` names changes - see
    * {@link UpdateRouteChanges}.
+   *
+   * The server judges the route the change produces rather than each field on its own, so a route turned
+   * into an upload route has to end up with a bucket and an authentication, and lose its application or
+   * module, in the same call.
    */
   async updateRoute(routeId: string, changes: UpdateRouteChanges = {}): Promise<Route> {
+    return toRoute(await this.call("update-route", routeChanges({ routeId }, changes)));
+  }
+
+  /**
+   * A new route made from an existing one, with the fields `changes` names changed.
+   *
+   * For a route that differs from another in one or two settings - the same path for another namespace,
+   * another method on the same backend - without restating the rest, and without the copy mistyping one of
+   * them. The changes are applied exactly as {@link updateRoute} applies them, and held to the same rules:
+   * the copy is judged as a whole, its path and methods may not collide with a route already there, and an
+   * application it names has to exist in the namespace the copy ends up in.
+   *
+   * Refused with HTTP 404 when there is no such route, and 409 when the copy's name is taken.
+   */
+  async copyRoute(routeId: string, changes: CopyRouteChanges = {}): Promise<Route> {
+    const { newRouteId, ...rest } = changes;
     const payload: Record<string, unknown> = { routeId };
-    for (const field of UPDATABLE) {
-      const value = changes[field];
-      if (value === undefined) continue;
-      payload[field] = field === "methods" ? [...(value as Iterable<string>)] : value;
-    }
-    return toRoute(await this.call("update-route", payload));
+    if (newRouteId) payload["newRouteId"] = newRouteId;
+    return toRoute(await this.call("copy-route", routeChanges(payload, rest)));
+  }
+
+  /**
+   * Gives a route another name, and nothing else.
+   *
+   * Path, backend, authentication, state and namespace stay as they are, and so does what the gateway
+   * serves: the change is one write, so its next refresh sees the route under the new name and never twice
+   * or not at all. The ERN moves with the name, since it is made from it.
+   *
+   * Refused with HTTP 409 when the new name is taken, and when the route is declared by an application's
+   * `euclid/` folder - EAP finds it there by name, so it is renamed there and the application applied,
+   * rather than here.
+   *
+   * @throws {Error} if `newRouteId` is empty or the route's current name - both refused by the server too.
+   */
+  async renameRoute(routeId: string, newRouteId: string): Promise<Route> {
+    if (!newRouteId) throw new Error("newRouteId is required");
+    if (newRouteId === routeId) throw new Error("newRouteId is the route's current name");
+    return toRoute(await this.call("rename-route", { routeId, newRouteId }));
   }
 
   /**
@@ -400,19 +458,16 @@ export class EuclidEag extends ModuleClient {
    * The routes whose path starts with a prefix - what somebody asking "what is published under `/api`"
    * wants. An empty prefix lists them all.
    *
-   * The prefix filters on the path rather than on the route ID, and is matched literally rather than as a
-   * pattern, so `/api/v1.0` does not also match `/api/v1X0`.
+   * The text filters on the path rather than on the route ID, and is matched literally unless `matchType`
+   * is {@link import("../match.js").REGEX}, so `/api/v1.0` does not also match `/api/v1X0`. `matchType`
+   * says what the text is - see {@link import("../match.js")}.
    *
    * The session's own account and namespace, as {@link getRoute}, {@link updateRoute} and
    * {@link deleteRoute} are - so this lists what the session can then address rather than everything the
    * gateway serves. The proxy itself routes across every namespace; this is the management view of it.
    */
-  async listRoutes(pathPrefix = "", matchType = ""): Promise<Route[]> {
-    const payload: Record<string, unknown> = { prefix: pathPrefix };
-    // Left out unless named: the server reads an absent matchType as a prefix match, which is what
-    // every listing did before the field existed.
-    if (matchType) payload["matchType"] = matchType;
-    const response = await this.call("list-routes", payload);
+  async listRoutes(pathPrefix = "", matchType?: MatchType): Promise<Route[]> {
+    const response = await this.call("list-routes", withMatch({ prefix: pathPrefix }, matchType));
     const routes = response["routes"];
     return Array.isArray(routes) ? routes.map(toRoute) : [];
   }
@@ -420,57 +475,22 @@ export class EuclidEag extends ModuleClient {
   /**
    * How many routes match, without listing them.
    *
-   * `listRoutes` is not paged, so counting through it means fetching every route to measure the
-   * length of the array. This is the figure on its own, read the same way a listing reads it - so a
-   * count and the list it stands for agree.
-   *
-   * The answer echoes the filter back, because a bare number does not say what it counted.
+   * {@link listRoutes} is not paged, so counting through it means fetching every route to measure the
+   * length of an array. This is the figure on its own, read the same way a listing reads it - so a count
+   * and the list it stands for agree. The answer echoes the filter back, because a bare number does not
+   * say what it counted.
    *
    * @param pathPrefix the text to match route IDs against; empty counts every route in the namespace
-   * @param matchType {@link MATCH_PREFIX} - the default - or one of its siblings
+   * @param matchType what that text is - see {@link import("../match.js")}
    */
-  async getRouteCount(pathPrefix = "", matchType = ""): Promise<RouteCount> {
-    const payload: Record<string, unknown> = {};
-    if (pathPrefix) payload["prefix"] = pathPrefix;
-    if (matchType) payload["matchType"] = matchType;
+  async getRouteCount(pathPrefix = "", matchType?: MatchType): Promise<RouteCount> {
+    const payload = pathPrefix ? withMatch({ prefix: pathPrefix }, matchType) : {};
     return toRouteCount(await this.call("get-route-count", payload));
   }
 
-  /**
-   * Copies a route, with anything about the copy that should differ.
-   *
-   * What a route being promoted wants - development to integration, integration to production - and
-   * the reason `newRouteId` is optional: a route ID is unique within a namespace, so a copy into
-   * another namespace usually keeps its name. A copy that would land on itself is refused, naming
-   * both ways out: give it a `newRouteId`, or a namespace other than the source's.
-   *
-   * The copy is made from the source and then the changes are applied, so anything not named is the
-   * source's - including its allowed sources and its authentication. It gets its own ERN and its own
-   * created date rather than the source's.
-   *
-   * @param routeId the route to copy
-   * @param changes what the copy differs in - `newRouteId`, `namespace`, and anything an update takes
-   */
-  async copyRoute(routeId: string, changes: CopyRouteChanges = {}): Promise<Route> {
-    const payload: Record<string, unknown> = { routeId };
-    if (changes.newRouteId) payload["newRouteId"] = changes.newRouteId;
-    for (const field of UPDATABLE) {
-      const value = changes[field];
-      if (value === undefined) continue;
-      payload[field] = field === "methods" ? [...(value as Iterable<string>)] : value;
-    }
-    return toRoute(await this.call("copy-route", payload));
-  }
-
-  /**
-   * Gives a route a different ID, keeping everything else about it.
-   *
-   * The ERN is rebuilt from the new ID, since a route's ERN names it. An ID that is already taken in
-   * this namespace is HTTP 409, and the ID the route already has is 400 rather than a success that
-   * changed nothing.
-   */
-  async renameRoute(routeId: string, newRouteId: string): Promise<Route> {
-    return toRoute(await this.call("rename-route", { routeId, newRouteId }));
+  /** One route, by its ID. */
+  async getRoute(routeId: string): Promise<Route> {
+    return toRoute(await this.call("get-route", { routeId }));
   }
 
   // -- who may reach a route -------------------------------------------------------------------
@@ -478,8 +498,8 @@ export class EuclidEag extends ModuleClient {
   /**
    * The addresses a route accepts.
    *
-   * Read `restricted` rather than the length of the list: **an empty list means every address**, not
-   * none, and that is how a route nobody restricted answers.
+   * Read `restricted` rather than the length of `allowedSources`: **an empty list means every address**,
+   * not none, and that is how a route nobody has restricted answers.
    */
   async listAllowedSources(routeId: string): Promise<AllowedSources> {
     return toAllowedSources(await this.call("list-allowed-sources", { routeId }));
@@ -488,13 +508,13 @@ export class EuclidEag extends ModuleClient {
   /**
    * Lets these addresses reach a route.
    *
-   * **The first one closes the route to everything else.** A route with no allowed sources accepts
-   * every address, so adding one turns it from open to restricted - which is the change worth knowing
-   * about, and the server logs it as such.
+   * **The first one closes the route to everything else.** A route with no allowed sources accepts every
+   * address, so adding one turns it from open to restricted - which is the change worth knowing about,
+   * and the server logs it as such.
    *
-   * Sources are IP addresses or CIDR networks, normalised by the server, and one it cannot read
-   * refuses the request rather than being skipped. Adding one the route already has is not an error
-   * and is left out of `added`: the route ends up as the caller asked, which is what the call is for.
+   * Sources are IP addresses or CIDR networks, normalised by the server; one it cannot read refuses the
+   * request rather than being skipped. Adding an address the route already has is not an error and is
+   * left out of `added`: the route ends up as the caller asked, which is what the call is for.
    */
   async addAllowedSource(routeId: string, sources: readonly string[]): Promise<AllowedSources> {
     return toAllowedSources(await this.call("add-allowed-source", { routeId, sources: [...sources] }));
@@ -503,30 +523,21 @@ export class EuclidEag extends ModuleClient {
   /**
    * Takes addresses off a route's list.
    *
-   * **Removing the last one opens the route to every address**, which is why the server refuses to do
-   * it unless `open` says so. That refusal is the point: a list emptied one entry at a time would
-   * otherwise end in the opposite of what somebody maintaining it meant.
+   * **Removing the last one opens the route to every address**, which is why the server refuses to do it
+   * unless `open` says so. That refusal is the point: a list emptied one entry at a time would otherwise
+   * end in the opposite of what somebody maintaining it meant.
    *
-   * A source the route does not have is HTTP 404 naming it, rather than a success that removed nothing
+   * An address the route does not have is HTTP 404 naming it, rather than a success that removed nothing
    * - a typo in an address is the likeliest way to think a route was narrowed when it was not.
    *
    * @param routeId the route
-   * @param sources the addresses to remove, exactly as they are stored
+   * @param sources the addresses to remove, as they are stored
    * @param open true to allow emptying the list, which opens the route to everything
    */
-  async removeAllowedSource(
-    routeId: string,
-    sources: readonly string[],
-    open = false,
-  ): Promise<AllowedSources> {
+  async removeAllowedSource(routeId: string, sources: readonly string[], open = false): Promise<AllowedSources> {
     const payload: Record<string, unknown> = { routeId, sources: [...sources] };
     if (open) payload["open"] = true;
     return toAllowedSources(await this.call("remove-allowed-source", payload));
-  }
-
-  /** One route, by its ID. */
-  async getRoute(routeId: string): Promise<Route> {
-    return toRoute(await this.call("get-route", { routeId }));
   }
 
   /**

@@ -48,6 +48,7 @@ export {
   isTokenValid,
   type CachedCredentials,
 } from "./credentials.js";
+export { CONTAINS, ENDS_WITH, MATCH_TYPES, PREFIX, REGEX, type MatchType, withMatch } from "./match.js";
 export {
   EVERY_NAMESPACE,
   PRIORITY_HIGH,
@@ -79,6 +80,8 @@ export type {
   Account,
   Grant,
   Role,
+  CopyUserGroupResult,
+  CopyUserResult,
   CreateAccessKeyResult,
   LoginResult,
   Metadata,
@@ -244,6 +247,8 @@ export type {
   BucketVersioningResult,
   BucketStateResult,
   AbortUploadResult,
+  CopyBucketResult,
+  CopyJob,
   CreateBucketResult,
   CreateDownloadResult,
   CreateUploadResult,
@@ -254,6 +259,7 @@ export type {
   LifecycleRule,
   ObjectAttribute,
   ObjectLifecycle,
+  ObjectListing,
   ObjectProblem,
   ObjectVersion,
   ObjectVersions,
@@ -293,10 +299,7 @@ export {
 export {
   DEFAULT_UPLOAD_PART_SIZE,
   EuclidEag,
-  MATCH_CONTAINS,
-  MATCH_ENDS_WITH,
-  MATCH_PREFIX,
-  MATCH_REGEX,
+  GATEWAY_DEFAULT_TIMEOUT,
   MAX_ROUTE_TIMEOUT,
   PROTOCOL_HTTP,
   PROTOCOL_HTTPS,
@@ -352,6 +355,9 @@ export {
   KEY_BINARY,
   KEY_NUMBER,
   KEY_STRING,
+  SCAN_BY_MODIFIED,
+  SCAN_BY_PARTITION_KEY,
+  SCAN_BY_SORT_KEY,
   SORT_BEGINS_WITH,
   SORT_BETWEEN,
   SORT_EQ,
@@ -389,6 +395,7 @@ export {
   MAX_QUEUE_DELAY,
   type CreateQueueOptions,
   type DeleteQueueOptions,
+  type ListMessagesOptions,
   type ListQueuesOptions,
   type PurgeQueueOptions,
   type PurgeAllQueuesOptions,
@@ -436,6 +443,8 @@ export {
   type CreateZoneOptions,
   type ListRecordsOptions,
   type ListZonesOptions,
+  type UpdateRecordOptions,
+  type UpdateZoneOptions,
 } from "./modules/eds.js";
 export {
   EuclidEmm,
@@ -489,16 +498,30 @@ export {
   type UpdateServerChanges,
 } from "./modules/ets.js";
 export {
+  COPY_FAILED,
+  COPY_FINISHED,
+  COPY_RUNNING,
   DEFAULT_CONCURRENCY,
   DEFAULT_PART_SIZE,
+  DELIMITER,
   EuclidEsm,
   LIFECYCLE_ARCHIVED,
   LIFECYCLE_STANDARD,
+  NOTHING_LEFT,
   OBJECT_CREATED,
   OBJECT_DELETED,
   OBJECT_UPDATED,
+  PROBLEM_EMPTY,
+  PROBLEM_KINDS,
+  PROBLEM_LONG,
+  PROBLEM_MISMATCH,
+  PROBLEM_MISSING,
+  PROBLEM_SHORT,
+  PROBLEM_UNREADABLE,
   parseBucketEvent,
   type AttributeOptions,
+  type CopyBucketOptions,
+  type CountBucketsOptions,
   type DeleteBucketOptions,
   type DownloadOptions,
   type ListBucketsOptions,
@@ -513,7 +536,7 @@ export {
 } from "./modules/esm.js";
 
 /** The version this package was published as. */
-export const VERSION = "0.22.0";
+export const VERSION = "0.23.1";
 
 /** Options {@link Euclid.login} passes through to the builder, for the case that needs no builder. */
 export interface LoginOptions {

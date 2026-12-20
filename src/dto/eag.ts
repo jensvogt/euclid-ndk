@@ -38,12 +38,12 @@ export interface RouteUpload {
 /**
  * The addresses a route accepts, after reading or changing them.
  *
- * `restricted` is the field to read rather than the length of the list: an empty `allowedSources`
- * means **every** address, not none, and a caller that treated an empty list as "nothing may reach
- * this" would have it exactly backwards.
+ * `restricted` is the field to read rather than the length of the list: an empty `allowedSources` means
+ * **every** address, not none, and a caller that treated an empty list as "nothing may reach this" would
+ * have it exactly backwards.
  *
- * `added` and `removed` are what this call changed, and are empty on a listing and on an add that
- * named sources the route already had - which is not an error, since the route ends up as asked.
+ * `added` and `removed` are what this call changed - empty on a listing, and empty on an add that named
+ * sources the route already had, which is not an error since the route ends up as asked.
  */
 export interface AllowedSources {
   routeId: string;
@@ -57,8 +57,8 @@ export interface AllowedSources {
 /**
  * How many routes match, with the filter echoed back.
  *
- * The filter comes back because a bare number does not say what it counted - and `prefix` and
- * `matchType` are empty when nothing narrowed it, which is the count of every route in the namespace.
+ * The filter comes back because a bare number does not say what it counted. Both fields are empty when
+ * nothing narrowed it, which is the count of every route in the namespace.
  */
 export interface RouteCount {
   prefix: string;
@@ -79,10 +79,10 @@ export interface Route {
   methods: string[];
   /**
    * The addresses and CIDR networks that may reach this route - **empty means every address**, which
-   * is how a route that nobody restricted answers.
+   * is how a route nobody has restricted answers.
    *
-   * See {@link import("../modules/eag.js").EuclidEag.listAllowedSources}, which answers the same list
-   * with `restricted` beside it rather than leaving a caller to read an empty list correctly.
+   * {@link import("../modules/eag.js").EuclidEag.listAllowedSources} answers the same list with
+   * `restricted` beside it, rather than leaving a caller to read an empty one correctly.
    */
   allowedSources: string[];
   /**
@@ -99,15 +99,15 @@ export interface Route {
   /** Where an upload route puts what it receives. Empty on a proxy route. */
   upload: RouteUpload;
   /**
-   * How long the gateway waits for the backend, in seconds, or 0 to follow the gateway's own
-   * default - see {@link import("../modules/eag.js").MAX_ROUTE_TIMEOUT}.
-   */
-  timeout: number;
-  /**
    * Whether the gateway is serving this path at all - see
    * {@link import("../modules/eag.js").EuclidEag.setRouteActive}.
    */
   active: boolean;
+  /**
+   * How long the gateway waits for this route's target, in seconds. Zero follows the gateway's own
+   * configured default - see {@link import("../modules/eag.js").GATEWAY_DEFAULT_TIMEOUT}.
+   */
+  timeout: number;
   created: string;
   modified: string;
 }
@@ -193,7 +193,7 @@ export function toAllowedSources(document: unknown): AllowedSources {
 export function toRouteCount(document: unknown): RouteCount {
   return {
     prefix: text(document, "prefix"),
-    // Echoed only when a prefix narrowed the count, and "prefix" is what an unnamed one means.
+    // Echoed only when a prefix narrowed the count, and an unnamed one means PREFIX.
     matchType: text(document, "matchType"),
     count: number(document, "count"),
   };
@@ -217,9 +217,9 @@ export function toRoute(document: unknown): Route {
     // and reading it as anything else would describe a behaviour the gateway never had.
     type: text(document, "type") || "PROXY",
     upload: toRouteUpload(object(document)["upload"]),
-    timeout: number(document, "timeout"),
     // Absent means serving, which is the server's default for a stored route.
     active: flag(document, "active", true),
+    timeout: number(document, "timeout"),
     created: text(document, "created"),
     modified: text(document, "modified"),
   };

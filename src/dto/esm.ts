@@ -13,7 +13,8 @@
  */
 
 import { toVariant, toVariantMap, type Variant } from "./com.js";
-import { documents, flag, number, object, stringMap, text } from "./json.js";
+import { toPage, type Page } from "./eam.js";
+import { documents, flag, number, object, stringMap, strings, text } from "./json.js";
 
 // -- resources -----------------------------------------------------------------------------------
 
@@ -134,12 +135,71 @@ export interface CreateBucketResult {
  *
  * The ERN is new as well as the name, so this is the one later calls have to use - nothing answers to
  * the old one afterwards.
+ *
+ * `objects` and `subscriptions` are what moved inside ESM. The last three are what outside ESM named
+ * the bucket and was moved with it: applications whose artifact bucket or resources named it, grants
+ * on it or on objects in it, and API gateway upload routes writing into it. Without them an
+ * application would fail to fetch its artifact on its next start, and an upload route would answer
+ * "bucket not found". An older server sends none of the three, and they read as zero.
  */
 export interface RenameBucketResult {
   name: string;
   ern: string;
   objects: number;
   subscriptions: number;
+  applications: number;
+  grants: number;
+  routes: number;
+}
+
+/**
+ * The bucket a copy made, at once, and the job filling it.
+ *
+ * The bucket exists when this comes back; its objects do not yet. `jobId` is what
+ * {@link import("../modules/esm.js").EuclidEsm.getCopyJob} follows, and `sourceObjects` and
+ * `sourceSize` are what the source held when the copy began - the figures to measure the job's
+ * progress against.
+ */
+export interface CopyBucketResult {
+  name: string;
+  ern: string;
+  jobId: string;
+  sourceObjects: number;
+  sourceSize: number;
+}
+
+/**
+ * How a bucket copy is getting on, or how it went.
+ *
+ * `copiedObjects` counts what was placed, directory markers included. `linkedObjects` is the part of
+ * that which cost no bytes: a hard link to the source's file, which is safe because ESM never changes
+ * an object file once written. `skippedObjects` is not a failure count - an archived object is skipped
+ * because its bytes are in an archive rather than a file of their own, and has to be restored and
+ * copied by itself.
+ *
+ * `lastKey` is the cursor: the job resumes after it, on whichever instance picks it up.
+ */
+export interface CopyJob {
+  jobId: string;
+  sourceErn: string;
+  targetErn: string;
+  /**
+   * `RUNNING`, `FINISHED` or `FAILED` - see {@link import("../modules/esm.js").COPY_RUNNING}.
+   * `RUNNING` covers a job waiting to be resumed after the instance working on it stopped: a job is
+   * not failed by an interruption, only by its target going away.
+   */
+  state: string;
+  copiedObjects: number;
+  copiedSize: number;
+  linkedObjects: number;
+  skippedObjects: number;
+  lastKey: string;
+  started: string;
+  modified: string;
+  /** Empty while the job runs. */
+  finished: string;
+  /** Why it failed; empty unless it did. */
+  error: string;
 }
 
 /** A bucket and the flag it now carries. */
@@ -389,6 +449,13 @@ export interface ObjectProblem {
   created: string;
   /** Anything more the check had to say, or empty. */
   detail: string;
+  /**
+   * Set by {@link import("../modules/esm.js").EuclidEsm.verifyObjects} when it was asked to delete
+   * problems of this kind: whether the delete went through. Absent when nobody asked.
+   */
+  deleted?: boolean;
+  /** Why the delete was refused, when it was; empty otherwise. */
+  deleteError: string;
 }
 
 /**
@@ -529,6 +596,53 @@ export function toRenameBucketResult(document: unknown): RenameBucketResult {
     ern: text(document, "ern"),
     objects: number(document, "objects"),
     subscriptions: number(document, "subscriptions"),
+    applications: number(document, "applications"),
+    grants: number(document, "grants"),
+    routes: number(document, "routes"),
+  };
+}
+
+/**
+ * One page of a bucket's objects, and - for a listing by level - the "directories" below it.
+ *
+ * `commonPrefixes` is only filled when the listing named a `delimiter`, and is then the paths
+ * directly below the level, each ending in the delimiter; `items` and `total` are then the keys at
+ * the level itself rather than everything under it. Without a delimiter it is empty and this is the
+ * same page every other listing answers with.
+ */
+export interface ObjectListing extends Page<EsmObject> {
+  commonPrefixes: string[];
+}
+
+export function toObjectListing(document: unknown): ObjectListing {
+  return { ...toPage(document, "objects", toEsmObject), commonPrefixes: strings(document, "commonPrefixes") };
+}
+
+export function toCopyBucketResult(document: unknown): CopyBucketResult {
+  return {
+    name: text(document, "name"),
+    ern: text(document, "ern"),
+    jobId: text(document, "jobId"),
+    sourceObjects: number(document, "sourceObjects"),
+    sourceSize: number(document, "sourceSize"),
+  };
+}
+
+export function toCopyJob(document: unknown): CopyJob {
+  return {
+    jobId: text(document, "jobId"),
+    sourceErn: text(document, "sourceErn"),
+    targetErn: text(document, "targetErn"),
+    state: text(document, "state"),
+    copiedObjects: number(document, "copiedObjects"),
+    copiedSize: number(document, "copiedSize"),
+    linkedObjects: number(document, "linkedObjects"),
+    skippedObjects: number(document, "skippedObjects"),
+    lastKey: text(document, "lastKey"),
+    started: text(document, "started"),
+    modified: text(document, "modified"),
+    finished: text(document, "finished"),
+    error: text(document, "error"),
   };
 }
 
@@ -624,6 +738,7 @@ export function toObjectProblem(document: unknown): ObjectProblem {
     internalDir: text(document, "internalDir"),
     created: text(document, "created"),
     detail: text(document, "detail"),
+    deleteError: "",
   };
 }
 

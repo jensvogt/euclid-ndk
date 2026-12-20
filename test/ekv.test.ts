@@ -18,8 +18,11 @@ import {
   Euclid,
   KEY_NUMBER,
   MODIFIED_ATTRIBUTE,
+  REGEX,
+  SCAN_BY_MODIFIED,
   SORT_BEGINS_WITH,
   SORT_BETWEEN,
+  SORT_EQ,
   SORT_GE,
   WHOLE_PARTITION,
   type EuclidEkv,
@@ -368,6 +371,52 @@ describe("reading many", () => {
     // No paging at all means the whole table, which is what a page size of zero says.
     assert.equal((await ekv.scan(TABLE)).count, 5);
     assert.equal(tables.items.size, 5);
+  });
+
+  it("sends a scan's filters, and only the ones that say something", async () => {
+    await ekv.scan(TABLE, {
+      sortColumn: SCAN_BY_MODIFIED,
+      sortDirection: "desc",
+      modifiedFrom: "2026-12-01T00:00:00Z",
+      modifiedTo: "2026-12-09T00:00:00Z",
+      attributeName: "startedAt",
+      attributeOperator: SORT_BETWEEN,
+      attributeValue: 1,
+      attributeUpper: 3,
+    });
+    assert.deepEqual(gateway.last().json(), {
+      table: TABLE,
+      pageSize: 0,
+      pageIndex: 0,
+      sortColumn: "modified",
+      sortDirection: "desc",
+      modifiedFrom: "2026-12-01T00:00:00Z",
+      modifiedTo: "2026-12-09T00:00:00Z",
+      attributeName: "startedAt",
+      attributeOperator: "between",
+      attributeValue: 1,
+      attributeUpper: 3,
+    });
+
+    // An attribute named without an operator is tested for equality.
+    await ekv.scan(TABLE, { attributeName: "status", attributeValue: "open" });
+    assert.deepEqual(gateway.last().json(), {
+      table: TABLE, pageSize: 0, pageIndex: 0, attributeName: "status", attributeOperator: "eq", attributeValue: "open",
+    });
+  });
+
+  it("refuses a scan filter the server would refuse, before sending it", async () => {
+    await assert.rejects(ekv.scan(TABLE, { attributeOperator: SORT_EQ, attributeValue: 1 }), /needs an attributeName/);
+    await assert.rejects(ekv.scan(TABLE, { attributeName: "n", attributeOperator: SORT_BETWEEN, attributeValue: 1 }), /both/);
+    assert.deepEqual(gateway.requests.filter((request) => request.action === "scan"), []);
+  });
+
+  it("lists tables by any match type", async () => {
+    gateway.answer("ekv", "list-tables", { tables: [], total: 0 });
+    await ekv.listTables({ prefix: "^sess", matchType: REGEX });
+    assert.equal(gateway.last().json()["matchType"], "regex");
+    await ekv.listTables({ prefix: "sess" });
+    assert.equal("matchType" in gateway.last().json(), false);
   });
 });
 

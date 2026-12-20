@@ -14,6 +14,7 @@
 import type { EuclidHttpClient, Response } from "../http/client.js";
 import { EuclidServiceError } from "../errors.js";
 import type { EuclidSession } from "./eam.js";
+import { type MatchType, withMatch } from "../match.js";
 
 /**
  * What an action whose body is bytes will take.
@@ -39,6 +40,11 @@ export interface PageOptions {
  */
 export interface ListOptions extends PageOptions {
   prefix?: string;
+  /**
+   * What `prefix` is: the start of the name (the default), its end, any part of it, or a regular
+   * expression - see {@link import("../match.js")}.
+   */
+  matchType?: MatchType;
 }
 
 /** What a {@link ModuleClient} needs beyond the session: which module it is, and how it behaves. */
@@ -207,7 +213,7 @@ export function pagePayload(options: PageOptions, defaultSortColumn: string): Re
 
 /** The same, for the listings that also narrow by prefix. */
 export function listPayload(options: ListOptions, defaultSortColumn: string): Record<string, unknown> {
-  return { prefix: options.prefix ?? "", ...pagePayload(options, defaultSortColumn) };
+  return withMatch({ prefix: options.prefix ?? "", ...pagePayload(options, defaultSortColumn) }, options.matchType);
 }
 
 /** One request body's bytes, whichever of the three spellings a caller reached for. */

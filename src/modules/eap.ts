@@ -81,6 +81,7 @@ import {
   type WorkerNodeDetails,
 } from "../dto/eap.js";
 import { ModuleClient } from "./base.js";
+import { type MatchType, withMatch } from "../match.js";
 import type { EuclidSession } from "./eam.js";
 
 export const TARGET = "eap";
@@ -593,9 +594,11 @@ export class EuclidEap extends ModuleClient {
    *
    * The declaration is a file the application has already stored beside its artifact -
    * `<applicationId>.euclid.json` in the bucket it deploys from - naming the queues, topics and buckets it owns
-   * and the ones belonging to others that it reaches. This applies it: creates what is missing, grants the
-   * access it asks for, and **deletes what this application created and the declaration no longer names**,
-   * with everything that resource held.
+   * and the ones belonging to others that it uses. This applies it: creates what is missing with the settings
+   * the file names, brings what exists into line, adopts an untagged object of the right name, makes its access
+   * grants exactly the ones it asks for, and removes what it owned and no longer declares - **when that is
+   * empty**. `prune: false` keeps even the empty ones. See {@link InfrastructureResult} for how each is
+   * reported.
    *
    * Applying is idempotent and changes nothing about the running instances - the modification date is
    * deliberately not stamped, so the manager does not read it as a new revision and cycle the pool. It happens
@@ -604,7 +607,7 @@ export class EuclidEap extends ModuleClient {
    *
    * An application with no declaration stored is answered rather than refused, with `declared` false. A
    * declaration that cannot be applied rejects: one that names a resource belonging to another application, or
-   * claims one it does not own, throws rather than being partly applied.
+   * uses one that does not exist, throws with HTTP 400 rather than being partly applied.
    */
   async applyInfrastructure(applicationId: string, options: ApplyInfrastructureOptions = {}): Promise<InfrastructureResult> {
     const payload: Record<string, unknown> = { applicationId };
@@ -705,7 +708,11 @@ export class EuclidEap extends ModuleClient {
 
 
   /**
-   * The applications whose ID starts with a prefix; an empty prefix lists them all.
+   * The applications whose ID matches; an empty prefix lists them all.
+   *
+   * `matchType` says what `prefix` is - the start of the ID (the default), its end, any part of it, or a
+   * regular expression; see {@link import("../match.js")}. An expression the server cannot compile is
+   * refused with HTTP 400 rather than answered with an empty list.
    *
    * The session's own account and namespace, not the installation: every other action here resolves an
    * application ID in the namespace the request was made in, so a listing that crossed namespaces would show
@@ -715,8 +722,8 @@ export class EuclidEap extends ModuleClient {
    * A list rather than a page: EAP answers with every match at once, since an installation has tens of
    * applications rather than thousands.
    */
-  async listApplications(prefix = ""): Promise<Application[]> {
-    const response = await this.call("list-applications", { prefix });
+  async listApplications(prefix = "", matchType?: MatchType): Promise<Application[]> {
+    const response = await this.call("list-applications", withMatch({ prefix }, matchType));
     const applications = response["applications"];
     return Array.isArray(applications) ? applications.map(toApplication) : [];
   }

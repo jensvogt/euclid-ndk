@@ -29,6 +29,7 @@ import {
   type DeleteServerResult,
   type TransferServer,
 } from "../dto/ets.js";
+import { withMatch, type MatchType } from "../match.js";
 import { ModuleClient } from "./base.js";
 import type { EuclidSession } from "./eam.js";
 
@@ -186,13 +187,14 @@ export class EuclidEts extends ModuleClient {
   }
 
   /**
-   * The transfer servers whose ID starts with a prefix; an empty prefix lists them all.
+   * The transfer servers whose ID starts with a prefix; an empty prefix lists them all. `matchType` says
+   * what the text is instead - see {@link import("../match.js")}.
    *
    * The session's own account and namespace, as every other action here is - so this lists what the session
    * can then address rather than every server on the host.
    */
-  async listServers(prefix = ""): Promise<TransferServer[]> {
-    return toTransferServers(await this.call("list-servers", { prefix }));
+  async listServers(prefix = "", matchType?: MatchType): Promise<TransferServer[]> {
+    return toTransferServers(await this.call("list-servers", withMatch({ prefix }, matchType)));
   }
 
   /** Removes a transfer server. Stop it first - this does not. */

@@ -1,27 +1,90 @@
 name: publish
 
-# Pushing a v* tag publishes that version to npm. The manual trigger builds and publishes whatever
-# main says, which is what the first release after this workflow lands needs: a workflow only runs
-# for a tag if it already existed at that tag's commit.
+# A release is a version number nobody has tagged yet. Once the node workflow has built and tested
+# main, this one reads package.json: a version that already has a v* tag is out already and nothing
+# happens, while a new one is published to npm and then tagged, with a GitHub release whose notes are
+# the body of the commit that set the version. So cutting a release is one commit to main that bumps
+# package.json, package-lock.json and VERSION in src/index.ts - no tag to push by hand.
+#
+# Pushing a v* tag by hand still publishes that version, and the manual trigger still publishes
+# whatever main says. The tag this workflow creates does not start a second run: a tag pushed with
+# the workflow's own token triggers no workflows, which is what keeps one release to one publish.
+#
+# The publish stays in this file rather than moving into the node workflow, because npm's trusted
+# publisher names the workflow file it accepts an OIDC identity from, and that file is this one.
 on:
+  workflow_run:
+    workflows: [node]
+    types: [completed]
+    branches: [main]
   push:
     tags: ["v*"]
   workflow_dispatch:
 
 jobs:
+  # Decides whether there is anything to release, and at which commit. A workflow_run fires for
+  # every build of main, pull request merges and plain pushes alike, so most runs stop here.
+  check:
+    runs-on: ubuntu-latest
+    # Only a build of a push to main that passed: a failed build releases nothing, and the node
+    # workflow's pull_request runs are not builds of main however their branch is named.
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+    outputs:
+      release: ${{ steps.decide.outputs.release }}
+      sha: ${{ steps.decide.outputs.sha }}
+      version: ${{ steps.decide.outputs.version }}
+
+    steps:
+      # The commit the build tested, not whatever main has moved on to since.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          fetch-depth: 0
+
+      - name: Decide
+        id: decide
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          sha="$(git rev-parse HEAD)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+          if [ "$GITHUB_EVENT_NAME" != "workflow_run" ]; then
+            # A tag pushed by hand, or the manual trigger: publish what was asked for.
+            echo "release=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Asked of the remote rather than of the checkout, since a tag is the one thing a
+          # checkout of a commit is not guaranteed to have.
+          if git ls-remote --exit-code --tags origin "refs/tags/v$version" > /dev/null; then
+            echo "v$version is already released - nothing to do"
+            echo "release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "v$version has no tag - releasing it from $sha"
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          fi
+
   build:
+    needs: check
+    if: needs.check.outputs.release == 'true'
     runs-on: ubuntu-latest
 
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.check.outputs.sha }}
 
       - uses: actions/setup-node@v7
         with:
           node-version: "24"
 
-      # A tag push does not run the test workflow - that one triggers on branches - so the tests run
-      # here too. Publishing something that was never tested is the one mistake this workflow could
-      # make that nobody can take back: a version on npm can be deprecated, never replaced.
+      # The node workflow has run these already when this is a release of main, but not for a tag
+      # pushed by hand, and they are cheap next to what they guard: publishing something that was
+      # never tested is the one mistake this workflow could make that nobody can take back - a
+      # version on npm can be deprecated, never replaced.
       - name: Install
         run: npm ci
 
@@ -32,7 +95,7 @@ jobs:
       # after. If they disagree, "npm install euclid-ndk@0.1.0" and the v0.1.0 tag are different
       # code, and the tag is the one nobody can check afterwards.
       - name: Check the tag against the version
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
         run: |
           tagged="${GITHUB_REF_NAME#v}"
           declared="$(node -p "require('./package.json').version")"
@@ -107,3 +170,43 @@ jobs:
       # to leak or rotate.
       - name: Publish
         run: npm publish *.tgz --provenance --access public
+
+  # Tagged after the publish rather than before, so a publish that fails leaves no tag behind: the
+  # next build of main then tries the same version again instead of taking the tag as proof that it
+  # went out. Re-running just this job is enough if it is the part that failed.
+  release:
+    needs: [check, publish]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.check.outputs.sha }}
+          fetch-depth: 0
+
+      # The notes are the body of the commit that set the version - the release commit's message is
+      # where what a release carries gets written - and GitHub's generated list of changes when that
+      # body is empty. A tag pushed by hand gets its release here too, unless one was made already.
+      - name: Tag and create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.check.outputs.version }}
+          SHA: ${{ needs.check.outputs.sha }}
+        run: |
+          tag="v$VERSION"
+          if gh release view "$tag" > /dev/null 2>&1; then
+            echo "$tag already has a release"
+            exit 0
+          fi
+
+          bump="$(git log -1 --format=%H -G"\"version\": \"$VERSION\"" -- package.json)"
+          # Markdown as written, minus the trailers - a co-author line is about the commit, not the release.
+          git log -1 --format=%b "${bump:-$SHA}" | grep -v -i -E '^(co-authored-by|signed-off-by):' > notes.md || true
+
+          if [ -s notes.md ]; then
+            gh release create "$tag" --target "$SHA" --title "euclid-ndk $VERSION" --notes-file notes.md --latest
+          else
+            gh release create "$tag" --target "$SHA" --title "euclid-ndk $VERSION" --generate-notes --latest
+          fi

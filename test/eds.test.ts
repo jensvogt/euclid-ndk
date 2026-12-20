@@ -127,6 +127,24 @@ describe("zones", () => {
     assert.deepEqual(gateway.last().json(), { name: "example.com" });
   });
 
+  it("updates only what it is given, and refuses an update that changes nothing", async () => {
+    gateway.answer("eds", "update-zone", { ...ZONE, ttl: 60 });
+
+    const zone = await eds.updateZone("example.com", { ttl: 60 });
+    // The description is left out rather than sent empty, which the server would read as "clear it".
+    assert.deepEqual(gateway.last().json(), { name: "example.com", ttl: 60 });
+    assert.equal(zone.ttl, 60);
+
+    await eds.updateZone("example.com", { description: "" });
+    assert.deepEqual(gateway.last().json(), { name: "example.com", description: "" });
+
+    const before = gateway.requests.length;
+    await assert.rejects(() => eds.updateZone("example.com", {}), RangeError);
+    // Zero is the default on create and a typo on update, so it is refused here.
+    await assert.rejects(() => eds.updateZone("example.com", { ttl: 0 }), RangeError);
+    assert.equal(gateway.requests.length, before);
+  });
+
   it("answers a zone of another account as a miss", async () => {
     // 404 rather than 403, the way a listing would not have shown it either.
     gateway.answer("eds", "get-zone", { error: "Zone does not exist: somebody.else" }, 404);
@@ -270,6 +288,56 @@ describe("records", () => {
 });
 
 // -- resolving ------------------------------------------------------------------------------------
+
+describe("updating a record set", () => {
+  const SET = { zone: "example.com", name: "api.example.com", type: "A", ttl: 0, values: ["10.1.2.5"] };
+
+  it("sends removals and additions together, so one call swaps a value", async () => {
+    gateway.answer("eds", "update-record", SET);
+
+    const record = await eds.updateRecord("example.com", "api", RECORD_A, {
+      removeValues: ["10.1.2.4"],
+      addValues: ["10.1.2.5"],
+    });
+    // No ttl unless one is given: its absence is what keeps the set's own.
+    assert.deepEqual(gateway.last().json(), {
+      zone: "example.com",
+      name: "api",
+      type: "A",
+      addValues: ["10.1.2.5"],
+      removeValues: ["10.1.2.4"],
+    });
+    assert.deepEqual(record.values, ["10.1.2.5"]);
+
+    // Zero puts a set back to the zone's TTL, which is a setting a record - unlike a zone - can have.
+    await eds.updateRecord("example.com", "api", RECORD_A, { ttl: 0 });
+    assert.deepEqual(gateway.last().json(), {
+      zone: "example.com",
+      name: "api",
+      type: "A",
+      addValues: [],
+      removeValues: [],
+      ttl: 0,
+    });
+  });
+
+  it("refuses nothing to change here, and leaves a missing value to the server", async () => {
+    const before = gateway.requests.length;
+    await assert.rejects(() => eds.updateRecord("example.com", "api", RECORD_A, {}), RangeError);
+    await assert.rejects(() => eds.updateRecord("example.com", "api", RECORD_A, { ttl: -1 }), RangeError);
+    assert.equal(gateway.requests.length, before);
+
+    // Whether a value is there is the server's to say, comparing as it encodes them.
+    gateway.answer("eds", "update-record", { error: "'10.9.9.9' is not one of the A values at api.example.com" }, 400);
+    await assert.rejects(
+      () => eds.updateRecord("example.com", "api", RECORD_A, { removeValues: ["10.9.9.9"] }),
+      (error: EuclidServiceError) => {
+        assert.deepEqual([error.action, error.status], ["update-record", 400]);
+        return true;
+      },
+    );
+  });
+});
 
 describe("resolving", () => {
   it("answers from the catalogue the DNS side serves", async () => {

@@ -139,9 +139,22 @@ export class EuclidEns extends ModuleClient {
     await this.call("delete-topic", { ern });
   }
 
-  /** One page of topics, and how many exist in total. */
+  /**
+   * One page of topics, and how many exist in total. `prefix` is read as `matchType` says - see
+   * {@link import("../match.js")}.
+   */
   async listTopics(options: ListOptions = {}): Promise<Page<Topic>> {
     return toPage(await this.call("list-topics", listPayload(options, "name")), "topics", toTopic);
+  }
+
+  /**
+   * How many topics there are, optionally only those whose name matches.
+   *
+   * The total of a one-row {@link listTopics}, which is how `euclid-cli ens get-topic-count` answers it
+   * too: there is no counting action of its own.
+   */
+  async countTopics(options: Omit<ListOptions, keyof PageOptions> = {}): Promise<number> {
+    return (await this.listTopics({ ...options, pageSize: 1, pageIndex: 0 })).total;
   }
 
   /** The ERN of the topic of this name, in the session's account and namespace. */

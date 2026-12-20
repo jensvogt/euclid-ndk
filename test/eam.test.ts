@@ -16,7 +16,7 @@ import { afterEach, beforeEach, describe, it } from "node:test";
 import { RFC9421 } from "../src/index.js";
 import { save } from "../src/credentials.js";
 import { Euclid } from "../src/index.js";
-import { AUTH_BEARER, AUTH_SIGNATURE, ROLE_OPERATOR } from "../src/index.js";
+import { AUTH_BEARER, AUTH_SIGNATURE, ENDS_WITH, REGEX, ROLE_OPERATOR } from "../src/index.js";
 import { EuclidAuthenticationError, EuclidServiceError } from "../src/errors.js";
 import { ACCESS_KEY_ID, FakeGateway, prepareLogin, token, type RecordedRequest } from "./fake-gateway.js";
 
@@ -516,6 +516,81 @@ describe("operations", () => {
 
     assert.deepEqual(gateway.last().json(), { userId: "jill", email: "jill@example.com" });
     assert.deepEqual([changed.userId, changed.email], ["jill", "jill@example.com"]);
+  });
+
+  it("copies a user, standing and all, with an id, password and email of their own", async () => {
+    prepared();
+    gateway.answer("eam", "copy-user", {
+      user: { userId: "jill", email: "jill@example.com" },
+      copiedFrom: "jens",
+      grants: 3,
+      groups: 2,
+    });
+
+    const session = await Euclid.forServer(gateway.baseUrl).login("jens", "secret");
+    const copy = await session.copyUser("jens", "jill", "s3cret", "jill@example.com");
+
+    assert.deepEqual(gateway.last().json(), {
+      userId: "jens",
+      newUserId: "jill",
+      password: "s3cret",
+      email: "jill@example.com",
+    });
+    assert.deepEqual([copy.user.userId, copy.copiedFrom, copy.grants, copy.groups], ["jill", "jens", 3, 2]);
+
+    // Each refused by the server too; refused here before the round trip.
+    const requests = gateway.requests.length;
+    await assert.rejects(() => session.copyUser("jens", "jill", "", "jill@example.com"), /password/);
+    await assert.rejects(() => session.copyUser("jens", "jill", "s3cret", ""), /email/);
+    await assert.rejects(() => session.copyUser("jens", "jens", "s3cret", "jill@example.com"), /being copied/);
+    assert.equal(gateway.requests.length, requests);
+    session.close();
+  });
+
+  it("copies a user group by name, refusing an ERN for the new one", async () => {
+    prepared();
+    gateway.answer("eam", "copy-user-group", {
+      userGroup: { name: "operators-eu", members: ["jens", "jill"] },
+      copiedFrom: "operators",
+      members: 2,
+      grants: 4,
+    });
+
+    const session = await Euclid.forServer(gateway.baseUrl).login("jens", "secret");
+    const copy = await session.copyUserGroup("operators", "operators-eu");
+
+    assert.deepEqual(gateway.last().json(), { name: "operators", newName: "operators-eu" });
+    assert.deepEqual([copy.userGroup.name, copy.copiedFrom, copy.members, copy.grants], ["operators-eu", "operators", 2, 4]);
+
+    await assert.rejects(() => session.copyUserGroup("operators", "ern:eam:group/x"), /not an ERN/);
+    session.close();
+  });
+
+  it("searches every EAM listing by a match type", async () => {
+    prepared();
+    gateway.answer("eam", "list-users", { users: [], total: 0 });
+    gateway.answer("eam", "list-user-groups", { userGroups: [], total: 0 });
+    gateway.answer("eam", "list-accounts", { accounts: [], total: 0 });
+    gateway.answer("eam", "list-namespaces", { namespaces: [], total: 0 });
+    gateway.answer("eam", "list-roles", { roles: [], total: 0 });
+
+    const session = await Euclid.forServer(gateway.baseUrl).login("jens", "secret");
+
+    await session.listUsers({ prefix: "^j.*s$", matchType: REGEX });
+    assert.equal(gateway.last().json()["matchType"], "regex");
+    await session.listUserGroups({ prefix: "-eu", matchType: ENDS_WITH });
+    assert.equal(gateway.last().json()["matchType"], "endsWith");
+    await session.listAccounts({ prefix: "acme", matchType: REGEX });
+    assert.equal(gateway.last().json()["matchType"], "regex");
+    await session.listNamespaces("000000000000", { prefix: "dev", matchType: ENDS_WITH });
+    assert.equal(gateway.last().json()["matchType"], "endsWith");
+    await session.listRoles({ prefix: "op", matchType: REGEX });
+    assert.equal(gateway.last().json()["matchType"], "regex");
+
+    // The default is left out, so the request is the one an older server already understood.
+    await session.listUsers({ prefix: "j" });
+    assert.equal("matchType" in gateway.last().json(), false);
+    session.close();
   });
 });
 

@@ -177,19 +177,24 @@ export interface RebalanceResult {
 }
 
 /**
- * What applying an application's infrastructure declaration came to.
+ * What applying an infrastructure declaration came to, or would - see `dryRun`.
  *
  * `declared` false means the application has no declaration stored - not that applying one failed. Nothing was
- * created, deleted or granted, and the four lists are empty; an application that provisions its resources by
- * hand reads this way every time and is not in error.
+ * created, deleted or granted, and the lists are empty; an application that provisions its resources by hand
+ * reads this way every time and is not in error.
  *
- * `deleted` is the half worth reading before trusting a declaration: a reconcile is full, so a resource this
- * application created and the declaration no longer names is removed, taking a queue's messages or a bucket's
- * objects with it. It is named here rather than counted so that a removal nobody intended is visible.
+ * `created` is what did not exist; `adopted` what existed untagged and is now this owner's; `updated` what
+ * existed and had a setting the declaration names brought into line. A setting the declaration leaves out is
+ * left alone.
  *
- * `granted` and `revoked` name roles rather than permissions, and a re-apply that changes nothing still
- * reports every `access-` role in both: they are replaced wholesale rather than diffed, so the same role
- * appears as revoked and granted again.
+ * `deleted` is the half worth reading before trusting a declaration: an object this owner made and the
+ * declaration no longer names is removed - but **only when empty**. One that still holds something - a queue's
+ * messages, a bucket's objects, a table's items - is in `kept` with the reason, and stays owned so the next
+ * apply offers it again. A line removed from a file is not a decision to destroy what is in the queue.
+ *
+ * `granted` and `revoked` name roles rather than permissions, and are made to match the declaration rather
+ * than replaced: what it asks for and already has is left alone, so a re-apply that changes nothing reports
+ * nothing in either, and a grant an operator made by hand survives.
  */
 export interface InfrastructureResult {
   applicationId: string;
@@ -211,8 +216,9 @@ export interface InfrastructureResult {
   deleted: string[];
   /**
    * Resources the declaration no longer names and that were **not** removed, each with the server's
-   * reason - a queue with messages on it, a bucket holding objects. Reading this is how a caller finds
-   * out that a reconcile left something behind rather than silently keeping it.
+   * reason - `no longer declared, but it still holds 3 message(s)`, or that pruning was off. They stay
+   * owned, so the next apply offers them again; reading this is how a caller finds out that a reconcile
+   * left something behind rather than silently keeping it.
    */
   kept: InfrastructureKept[];
   granted: string[];
