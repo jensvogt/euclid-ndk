@@ -1,5 +1,11 @@
 # euclid-ndk
 
+![Release](https://img.shields.io/github/v/release/jensvogt/euclid-ndk)
+![Downloads](https://img.shields.io/npm/dm/euclid-ndk?label=downloads)
+![License](https://img.shields.io/github/license/jensvogt/euclid-ndk)
+![Language](https://img.shields.io/github/languages/top/jensvogt/euclid-ndk)
+![CI](https://img.shields.io/github/actions/workflow/status/jensvogt/euclid-ndk/node.yml)
+
 Node.js client library for the [euclid](https://github.com/jensvogt/euclid) server.
 
 Fifteen modules so far. EAM - euclid's access management module - is where a login comes from; ESM
@@ -1087,6 +1093,8 @@ secret is moved off a key that is being retired.
 | Method | Action |
 | --- | --- |
 | `createRoute`, `createModuleRoute`, `createUploadRoute`, `updateRoute`, `getRoute`, `listRoutes`, `deleteRoute` | published paths |
+| `copyRoute`, `renameRoute`, `getRouteCount` | promoting a route, naming it again, and how many there are |
+| `listAllowedSources`, `addAllowedSource`, `removeAllowedSource` | which addresses may reach a route |
 | `setRouteActive` | taking one out of service, and putting it back |
 | `listListeners` | the ports the gateway answers on, and whether it is answering |
 | `metrics` | EAG's own metrics |
@@ -1145,6 +1153,50 @@ header is a claim and the limit is what holds when the claim was a lie.
 Keys are checked rather than trusted: an empty path segment, a `.` or `..` segment, or a null byte is
 refused, so a caller cannot climb out of the prefix it was given. A route stored before the type existed
 reads as `ROUTE_PROXY`, which is what it is.
+
+### Who may reach a route
+
+A route is reachable from **every** address until somebody restricts it, which is the thing to get the
+right way round:
+
+```ts
+await eag.addAllowedSource("orders", ["10.0.0.0/8", "192.0.2.7"]);   // the first one closes the route
+const sources = await eag.listAllowedSources("orders");
+if (!sources.restricted) console.log("open to every address");
+```
+
+`restricted` is the field to read, not the length of `allowedSources`: an empty list means every
+address, not none, and a caller treating it as "nothing may reach this" would have it exactly backwards.
+Sources are IP addresses or CIDR networks, normalised by the server, and one it cannot read refuses the
+request rather than being skipped. Adding an address the route already has is not an error and comes back
+with an empty `added` - the route ends up as the caller asked, which is the point of the call.
+
+**Removing the last source opens the route to everything**, so the server refuses that unless
+`removeAllowedSource(routeId, sources, true)` says so. The refusal is the feature: a list emptied one
+entry at a time would otherwise end in the opposite of what somebody maintaining it meant. An address the
+route does not have is a 404 naming it rather than a success that removed nothing, because a typo in an
+address is the likeliest way to think a route was narrowed when it was not.
+
+`createRoute` and `updateRoute` take `allowedSources` as well, along with `timeout` - how long the
+gateway waits for the backend, in seconds, 0 for its own default and `MAX_ROUTE_TIMEOUT` (an hour) at
+most. A timeout out of range is refused rather than clamped: a route cut off sooner than its author was
+told is worse than a rejected configuration. Both are left out of a request entirely unless named, since
+an absent `allowedSources` leaves the route open and an absent `timeout` follows the gateway.
+
+### Copying, renaming and counting
+
+`copyRoute` is what promoting a route wants - development to integration, integration to production. The
+copy takes everything the changes do not name, including its allowed sources and authentication, and gets
+its own ERN and created date. `newRouteId` is optional because a route ID is unique within a namespace,
+so a copy into another usually keeps its name; a copy that would land on itself is refused, naming both
+ways out.
+
+`renameRoute` gives a route a different ID and rebuilds its ERN, which names it. `getRouteCount` is the
+number on its own - `listRoutes` is not paged, so counting through it means fetching every route to
+measure an array - and it echoes the filter back, because a bare number does not say what it counted.
+Both it and `listRoutes` take a `matchType`: `MATCH_PREFIX` (what an absent one means), `MATCH_ENDS_WITH`,
+`MATCH_CONTAINS` or `MATCH_REGEX`. Everything but the last is matched literally, so a search for `a.b`
+does not also find `aXb`.
 
 `listListeners` answers with a page of listeners plus `serving`, which says whether the gateway's ports are
 bound at all. A listener whose port was taken, or whose certificate could not be loaded, is still listed -

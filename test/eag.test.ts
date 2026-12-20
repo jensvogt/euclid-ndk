@@ -16,6 +16,8 @@ import { afterEach, beforeEach, describe, it } from "node:test";
 import {
   DEFAULT_UPLOAD_PART_SIZE,
   Euclid,
+  MATCH_CONTAINS,
+  MAX_ROUTE_TIMEOUT,
   PROTOCOL_HTTPS,
   ROUTE_AUTH_BASIC,
   ROUTE_AUTH_EUCLID,
@@ -39,7 +41,9 @@ const ROUTE = {
   moduleTarget: "",
   moduleAction: "",
   methods: ["GET", "POST"],
+  allowedSources: [],
   authentication: "EUCLID",
+  timeout: 0,
   active: true,
   created: "2026-09-10",
   modified: "2026-09-10",
@@ -272,6 +276,201 @@ describe("routes", () => {
 });
 
 // -- listeners --------------------------------------------------------------------------------------
+
+describe("who may reach a route", () => {
+  it("reads the list, where empty means every address", async () => {
+    gateway.answer("eag", "list-allowed-sources", {
+      routeId: "orders",
+      allowedSources: [],
+      count: 0,
+      restricted: false,
+    });
+
+    const open = await eag.listAllowedSources("orders");
+
+    assert.deepEqual(gateway.last().json(), { routeId: "orders" });
+    // The field to read, rather than the length of the list: no sources means every address, not
+    // none, and a caller reading the list alone would have it exactly backwards.
+    assert.deepEqual([open.count, open.restricted], [0, false]);
+  });
+
+  it("closes a route the first time a source is added", async () => {
+    gateway.answer("eag", "add-allowed-source", {
+      routeId: "orders",
+      allowedSources: ["10.0.0.0/8"],
+      count: 1,
+      restricted: true,
+      added: ["10.0.0.0/8"],
+    });
+
+    const restricted = await eag.addAllowedSource("orders", ["10.0.0.0/8"]);
+
+    assert.deepEqual(gateway.last().json(), { routeId: "orders", sources: ["10.0.0.0/8"] });
+    // Open to restricted is the change worth knowing about: everything else was reachable a moment ago.
+    assert.deepEqual([restricted.restricted, restricted.added], [true, ["10.0.0.0/8"]]);
+  });
+
+  it("reports an address the route already had as added nothing", async () => {
+    // Not an error: the route ends up as the caller asked, which is what the call is for.
+    gateway.answer("eag", "add-allowed-source", {
+      routeId: "orders",
+      allowedSources: ["10.0.0.0/8"],
+      count: 1,
+      restricted: true,
+      added: [],
+    });
+
+    assert.deepEqual((await eag.addAllowedSource("orders", ["10.0.0.0/8"])).added, []);
+  });
+
+  it("refuses to empty the list unless it is told to", async () => {
+    // A list emptied one entry at a time would end in the opposite of what somebody maintaining it
+    // meant, so the server refuses the last removal and names the way out.
+    gateway.answer(
+      "eag",
+      "remove-allowed-source",
+      { error: "Removing the last allowed source would open route orders to every address; ask for that with open (--open), or keep one" },
+      409,
+    );
+    await assert.rejects(
+      () => eag.removeAllowedSource("orders", ["10.0.0.0/8"]),
+      (error: EuclidServiceError) => {
+        assert.deepEqual([error.action, error.status], ["remove-allowed-source", 409]);
+        return true;
+      },
+    );
+    assert.deepEqual(gateway.last().json(), { routeId: "orders", sources: ["10.0.0.0/8"] });
+
+    gateway.answer("eag", "remove-allowed-source", {
+      routeId: "orders",
+      allowedSources: [],
+      count: 0,
+      restricted: false,
+      removed: ["10.0.0.0/8"],
+    });
+    const opened = await eag.removeAllowedSource("orders", ["10.0.0.0/8"], true);
+    assert.deepEqual(gateway.last().json(), { routeId: "orders", sources: ["10.0.0.0/8"], open: true });
+    assert.equal(opened.restricted, false);
+  });
+
+  it("passes on a 404 for an address the route does not have", async () => {
+    // A typo in an address is the likeliest way to think a route was narrowed when it was not.
+    gateway.answer("eag", "remove-allowed-source", { error: "Not an allowed source of route orders: 10.0.0.1" }, 404);
+
+    await assert.rejects(
+      () => eag.removeAllowedSource("orders", ["10.0.0.1"], true),
+      (error: EuclidServiceError) => {
+        assert.equal(error.status, 404);
+        return true;
+      },
+    );
+  });
+
+  it("carries sources and a timeout on a create, and only when they were named", async () => {
+    gateway.answer("eag", "create-route", { ...ROUTE, allowedSources: ["10.0.0.0/8"], timeout: 120 });
+
+    await eag.createRoute("orders", "/api/orders", {
+      applicationId: "order-service",
+      allowedSources: ["10.0.0.0/8"],
+      timeout: 120,
+    });
+    const sent = gateway.last().json();
+    assert.deepEqual(sent["allowedSources"], ["10.0.0.0/8"]);
+    assert.equal(sent["timeout"], 120);
+
+    // Neither is sent when neither was named: an absent allowedSources leaves the route open and an
+    // absent timeout follows the gateway's own default, so sending either would say something else.
+    await eag.createRoute("orders", "/api/orders", { applicationId: "order-service" });
+    const bare = gateway.last().json();
+    assert.ok(!("allowedSources" in bare) && !("timeout" in bare));
+  });
+
+  it("leaves a timeout out of range to the server to refuse", async () => {
+    // Refused rather than clamped: a route cut off sooner than its author was told is worse than a
+    // rejected configuration.
+    gateway.answer("eag", "update-route", { error: "timeout must be a whole number of seconds from 0 to 3600, 0 being the gateway's default" }, 400);
+
+    await assert.rejects(
+      () => eag.updateRoute("orders", { timeout: MAX_ROUTE_TIMEOUT + 1 }),
+      (error: EuclidServiceError) => {
+        assert.equal(error.status, 400);
+        return true;
+      },
+    );
+    assert.deepEqual(gateway.last().json(), { routeId: "orders", timeout: 3601 });
+  });
+});
+
+describe("copying, renaming and counting", () => {
+  it("copies a route, taking everything the changes do not name", async () => {
+    gateway.answer("eag", "copy-route", { ...ROUTE, routeId: "orders", namespace: "production" });
+
+    const copy = await eag.copyRoute("orders", { namespace: "production" });
+
+    // No newRouteId: a route ID is unique within a namespace, so a copy into another keeps its name.
+    assert.deepEqual(gateway.last().json(), { routeId: "orders", namespace: "production" });
+    assert.equal(copy.namespace, "production");
+
+    await eag.copyRoute("orders", { newRouteId: "orders-v2", path: "/api/v2/orders" });
+    assert.deepEqual(gateway.last().json(), {
+      routeId: "orders",
+      newRouteId: "orders-v2",
+      path: "/api/v2/orders",
+    });
+  });
+
+  it("passes on the refusal of a copy that would land on itself", async () => {
+    gateway.answer("eag", "copy-route", { error: "A copy needs a newRouteId, or a namespace other than the source's" }, 409);
+
+    await assert.rejects(
+      () => eag.copyRoute("orders"),
+      (error: EuclidServiceError) => {
+        assert.deepEqual([error.action, error.status], ["copy-route", 409]);
+        return true;
+      },
+    );
+  });
+
+  it("renames a route, and refuses the name it already has", async () => {
+    gateway.answer("eag", "rename-route", { ...ROUTE, routeId: "orders-api" });
+
+    const renamed = await eag.renameRoute("orders", "orders-api");
+    assert.deepEqual(gateway.last().json(), { routeId: "orders", newRouteId: "orders-api" });
+    assert.equal(renamed.routeId, "orders-api");
+
+    gateway.answer("eag", "rename-route", { error: "newRouteId is the route's current name" }, 400);
+    await assert.rejects(
+      () => eag.renameRoute("orders", "orders"),
+      (error: EuclidServiceError) => {
+        assert.equal(error.status, 400);
+        return true;
+      },
+    );
+  });
+
+  it("counts routes, with the filter echoed back", async () => {
+    gateway.answer("eag", "get-route-count", { count: 42 });
+    assert.deepEqual((await eag.getRouteCount()).count, 42);
+    // Nothing narrowing it is nothing sent, which counts every route in the namespace.
+    assert.deepEqual(gateway.last().json(), {});
+
+    gateway.answer("eag", "get-route-count", { prefix: "api", matchType: "contains", count: 7 });
+    const narrowed = await eag.getRouteCount("api", MATCH_CONTAINS);
+    assert.deepEqual(gateway.last().json(), { prefix: "api", matchType: "contains" });
+    // A bare number does not say what it counted, so the filter comes back with it.
+    assert.deepEqual([narrowed.prefix, narrowed.matchType, narrowed.count], ["api", "contains", 7]);
+  });
+
+  it("sends a match type on a listing only when it was given one", async () => {
+    gateway.answer("eag", "list-routes", { routes: [ROUTE] });
+
+    await eag.listRoutes("/api");
+    assert.deepEqual(gateway.last().json(), { prefix: "/api" });
+
+    await eag.listRoutes("orders", MATCH_CONTAINS);
+    assert.deepEqual(gateway.last().json(), { prefix: "orders", matchType: "contains" });
+  });
+});
 
 describe("upload routes", () => {
   it("writes into a bucket instead of forwarding anywhere", async () => {

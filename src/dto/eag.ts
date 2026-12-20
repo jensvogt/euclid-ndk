@@ -35,6 +35,37 @@ export interface RouteUpload {
   contentTypes: string[];
 }
 
+/**
+ * The addresses a route accepts, after reading or changing them.
+ *
+ * `restricted` is the field to read rather than the length of the list: an empty `allowedSources`
+ * means **every** address, not none, and a caller that treated an empty list as "nothing may reach
+ * this" would have it exactly backwards.
+ *
+ * `added` and `removed` are what this call changed, and are empty on a listing and on an add that
+ * named sources the route already had - which is not an error, since the route ends up as asked.
+ */
+export interface AllowedSources {
+  routeId: string;
+  allowedSources: string[];
+  count: number;
+  restricted: boolean;
+  added: string[];
+  removed: string[];
+}
+
+/**
+ * How many routes match, with the filter echoed back.
+ *
+ * The filter comes back because a bare number does not say what it counted - and `prefix` and
+ * `matchType` are empty when nothing narrowed it, which is the count of every route in the namespace.
+ */
+export interface RouteCount {
+  prefix: string;
+  matchType: string;
+  count: number;
+}
+
 export interface Route {
   routeId: string;
   ern: string;
@@ -46,6 +77,14 @@ export interface Route {
   moduleTarget: string;
   moduleAction: string;
   methods: string[];
+  /**
+   * The addresses and CIDR networks that may reach this route - **empty means every address**, which
+   * is how a route that nobody restricted answers.
+   *
+   * See {@link import("../modules/eag.js").EuclidEag.listAllowedSources}, which answers the same list
+   * with `restricted` beside it rather than leaving a caller to read an empty list correctly.
+   */
+  allowedSources: string[];
   /**
    * `NONE`, `EUCLID` or `BASIC` - what a caller has to present before anything is forwarded. See
    * {@link import("../modules/eag.js")}.
@@ -59,6 +98,11 @@ export interface Route {
   type: string;
   /** Where an upload route puts what it receives. Empty on a proxy route. */
   upload: RouteUpload;
+  /**
+   * How long the gateway waits for the backend, in seconds, or 0 to follow the gateway's own
+   * default - see {@link import("../modules/eag.js").MAX_ROUTE_TIMEOUT}.
+   */
+  timeout: number;
   /**
    * Whether the gateway is serving this path at all - see
    * {@link import("../modules/eag.js").EuclidEag.setRouteActive}.
@@ -135,6 +179,26 @@ export function toRouteUpload(document: unknown): RouteUpload {
   };
 }
 
+export function toAllowedSources(document: unknown): AllowedSources {
+  return {
+    routeId: text(document, "routeId"),
+    allowedSources: strings(document, "allowedSources"),
+    count: number(document, "count"),
+    restricted: flag(document, "restricted"),
+    added: strings(document, "added"),
+    removed: strings(document, "removed"),
+  };
+}
+
+export function toRouteCount(document: unknown): RouteCount {
+  return {
+    prefix: text(document, "prefix"),
+    // Echoed only when a prefix narrowed the count, and "prefix" is what an unnamed one means.
+    matchType: text(document, "matchType"),
+    count: number(document, "count"),
+  };
+}
+
 export function toRoute(document: unknown): Route {
   return {
     routeId: text(document, "routeId"),
@@ -147,11 +211,13 @@ export function toRoute(document: unknown): Route {
     moduleTarget: text(document, "moduleTarget"),
     moduleAction: text(document, "moduleAction"),
     methods: strings(document, "methods"),
+    allowedSources: strings(document, "allowedSources"),
     authentication: text(document, "authentication"),
     // "PROXY" when absent, the server's own rule for a route stored before the type existed: it forwards,
     // and reading it as anything else would describe a behaviour the gateway never had.
     type: text(document, "type") || "PROXY",
     upload: toRouteUpload(object(document)["upload"]),
+    timeout: number(document, "timeout"),
     // Absent means serving, which is the server's default for a stored route.
     active: flag(document, "active", true),
     created: text(document, "created"),

@@ -89,10 +89,12 @@ export type {
   UserGroup,
 } from "./dto/eam.js";
 export type {
+  AllowedSources,
   ListListenersResult,
   Listener,
   ListenerCertificate,
   Route,
+  RouteCount,
   RouteUpload,
 } from "./dto/eag.js";
 export type {
@@ -291,6 +293,11 @@ export {
 export {
   DEFAULT_UPLOAD_PART_SIZE,
   EuclidEag,
+  MATCH_CONTAINS,
+  MATCH_ENDS_WITH,
+  MATCH_PREFIX,
+  MATCH_REGEX,
+  MAX_ROUTE_TIMEOUT,
   PROTOCOL_HTTP,
   PROTOCOL_HTTPS,
   ROUTE_AUTH_BASIC,
@@ -298,6 +305,7 @@ export {
   ROUTE_AUTH_NONE,
   ROUTE_PROXY,
   ROUTE_UPLOAD,
+  type CopyRouteChanges,
   type CreateModuleRouteOptions,
   type CreateRouteOptions,
   type CreateUploadRouteOptions,
