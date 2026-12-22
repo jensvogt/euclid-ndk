@@ -331,7 +331,7 @@ calls scopes the second one.
 | `archiveObject`, `restoreObject` | moving one object's bytes into an archive, and bringing them back |
 | `getBucketLifecycle`, `setBucketLifecycle`, `deleteBucketLifecycle` | what a bucket archives on its own |
 | `stopBucket`, `startBucket` | holding a bucket's event notifications, and letting them go |
-| `setBucketVersioning`, `listObjectVersions` | keeping the object an upload replaces, and reading what it replaced |
+| `setBucketVersioning`, `listObjectVersions` | keeping the objects an upload replaces, how many of them, and reading them back |
 | `verifyObjects` | checking the files behind the records, and deleting what lost them |
 | `touchObject` | re-announce objects already stored, for a listener that missed their events |
 | `addObjectAttribute`, `setObjectAttribute`, `listObjectAttributes`, `deleteObjectAttribute` | user-defined attributes |
@@ -454,6 +454,26 @@ with one removes **only that version** - which is the only way a kept version is
 turning versioning off keeps the ones already made. `Object.versionId` is empty for a current object
 written before versioning was turned on; every non-current version has one. `Bucket.versioning` reports
 the setting.
+
+**`maxVersions` caps how many are kept**, and **0 keeps them all**:
+
+```ts
+await esm.setBucketVersioning(bucketErn, { maxVersions: 3 });   // the object, and three behind it
+```
+
+It is counted per key and does not count the current object, so 3 keeps the object and the three
+versions before it. It is applied when an upload makes a new version - the oldest beyond the limit go,
+row and file - so lowering it takes effect for each key the next time *that key* is written rather than
+pruning the bucket at once. A bucket nobody uploads to keeps what it already has.
+
+Each setting is left alone unless named: a call that sets only the limit leaves versioning as it stands,
+and the other way round, because the two cost very different amounts of disk and are changes somebody
+may well mean one at a time. Naming neither throws here rather than making a request the server would
+refuse. `setBucketVersioning(bucketErn, true)` still means what it did.
+
+`Bucket.maxVersions` reports it, and so does `listObjectVersions` - worth reading beside the versions it
+answers with, since a listing shorter than a key's history is the limit having pruned the oldest rather
+than a listing that lost anything.
 
 ### Holding a bucket's events
 

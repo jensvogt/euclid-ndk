@@ -793,6 +793,68 @@ describe("versioning", () => {
     gateway.answer("esm", "set-bucket-versioning", { ern: BUCKET, name: "reports", versioning: false });
     await esm.setBucketVersioning(BUCKET, false);
     assert.deepEqual(gateway.last().json(), { ern: BUCKET, enabled: false });
+
+    // The options form means the same thing as the boolean one.
+    gateway.answer("esm", "set-bucket-versioning", { ern: BUCKET, name: "reports", versioning: true });
+    await esm.setBucketVersioning(BUCKET, { enabled: true });
+    assert.deepEqual(gateway.last().json(), { ern: BUCKET, enabled: true });
+  });
+
+  it("sets the version limit without saying anything about versioning", async () => {
+    gateway.answer("esm", "set-bucket-versioning", {
+      ern: BUCKET,
+      name: "reports",
+      versioning: true,
+      maxVersions: 3,
+    });
+
+    const limited = await esm.setBucketVersioning(BUCKET, { maxVersions: 3 });
+
+    // Only the limit: turning versioning on or off and capping the versions kept cost very different
+    // amounts of disk, so the server leaves whichever was not named as it stands.
+    assert.deepEqual(gateway.last().json(), { ern: BUCKET, maxVersions: 3 });
+    // Both come back whichever was asked for.
+    assert.deepEqual([limited.versioning, limited.maxVersions], [true, 3]);
+
+    // Zero is a value, not an omission: it takes the limit off.
+    gateway.answer("esm", "set-bucket-versioning", { ern: BUCKET, name: "reports", versioning: true, maxVersions: 0 });
+    await esm.setBucketVersioning(BUCKET, { maxVersions: 0 });
+    assert.deepEqual(gateway.last().json(), { ern: BUCKET, maxVersions: 0 });
+  });
+
+  it("refuses a call that names neither before the round trip", async () => {
+    // The server refuses it too; this just says so without a request.
+    await assert.rejects(() => esm.setBucketVersioning(BUCKET, {}), /enabled, maxVersions, or both/);
+  });
+
+  it("reports the limit on the bucket and beside a version listing", async () => {
+    gateway.answer("esm", "list-buckets", {
+      total: 1,
+      buckets: [{ name: "reports", ern: BUCKET, versioning: true, maxVersions: 3 }],
+    });
+    gateway.answer("esm", "list-object-versions", {
+      bucketErn: BUCKET,
+      key: "q3.pdf",
+      versioning: true,
+      maxVersions: 3,
+      total: 2,
+      versions: [{ versionId: "v-3", latest: true }, { versionId: "v-2" }],
+    });
+
+    assert.equal((await esm.listBuckets()).items[0]?.maxVersions, 3);
+
+    // Worth reading beside the versions: a listing shorter than the key's history is the limit
+    // having pruned the oldest, not a listing that lost anything.
+    const listing = await esm.listObjectVersions(BUCKET, "q3.pdf");
+    assert.equal(listing.maxVersions, 3);
+    assert.equal(listing.versions.length, 2);
+  });
+
+  it("reads a bucket that says nothing about a limit as keeping every version", async () => {
+    // 0 is the server's own "keep them all", and what a bucket written before the limit existed means.
+    gateway.answer("esm", "list-buckets", { total: 1, buckets: [{ name: "reports", ern: BUCKET }] });
+
+    assert.equal((await esm.listBuckets()).items[0]?.maxVersions, 0);
   });
 
   it("lists every version of a key, with the current one marked", async () => {

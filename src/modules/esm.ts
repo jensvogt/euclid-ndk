@@ -254,6 +254,19 @@ export interface LifecycleRuleInput {
   enabled?: boolean;
 }
 
+/**
+ * What a bucket's versioning is set to. At least one is required; the other is left as it stands.
+ *
+ * Both are values rather than omissions when named: `enabled: false` stops new versions, and
+ * `maxVersions: 0` takes the limit off rather than meaning "unset".
+ */
+export interface BucketVersioningOptions {
+  /** Whether an upload over an existing key keeps the object it replaces. */
+  enabled?: boolean;
+  /** The most non-current versions a key keeps; 0 keeps them all. Negative is refused. */
+  maxVersions?: number;
+}
+
 /** Where a verification carries on from, and how much of the bucket it takes. */
 export interface VerifyObjectsOptions {
   /** The previous answer's `nextKey`; empty starts at the beginning of the bucket. */
@@ -993,9 +1006,39 @@ export class EuclidEsm extends ModuleClient {
    *
    * Turning it off keeps the versions already made; it only stops new ones. Nothing here deletes a
    * version - {@link deleteObject} with a `versionId` does.
+   *
+   * `maxVersions` caps how many non-current versions a key keeps, **0 meaning all of them**. It is
+   * counted per key and does not count the current object, so 3 keeps the object and the three versions
+   * before it, and it is applied when an upload makes a new version: the oldest beyond the limit go,
+   * row and file. Lowering it therefore takes effect for each key the next time *that key* is written
+   * rather than pruning the bucket at once - a bucket left untouched keeps what it already has.
+   *
+   * **Each setting is left alone unless it is named.** Turning versioning on or off and capping how
+   * many versions are kept cost very different amounts of disk, and are changes somebody may well mean
+   * one at a time, so a request that sets only the limit leaves versioning as it stands and the other
+   * way round. Naming neither is refused rather than being a call that does nothing.
+   *
+   * @param bucketErn the bucket, by name or by ERN
+   * @param versioning `true` or `false` for the old form, or `{ enabled, maxVersions }` to set either
+   *   or both
    */
-  async setBucketVersioning(bucketErn: string, enabled: boolean): Promise<BucketVersioningResult> {
-    return toBucketVersioningResult(await this.call("set-bucket-versioning", { ern: bucketErn, enabled }));
+  async setBucketVersioning(
+    bucketErn: string,
+    versioning: BucketVersioningOptions | boolean,
+  ): Promise<BucketVersioningResult> {
+    // A bare boolean is the older form of this call, which took `enabled` on its own. Kept working
+    // rather than renamed, since what it meant has not changed.
+    const settings = typeof versioning === "boolean" ? { enabled: versioning } : versioning;
+    if (settings.enabled === undefined && settings.maxVersions === undefined) {
+      throw new Error("name enabled, maxVersions, or both");
+    }
+
+    const payload: Record<string, unknown> = { ern: bucketErn };
+    // Each one sent only when named, because that is how the server is told to leave the other as it
+    // is - and false and 0 are both values here rather than omissions.
+    if (settings.enabled !== undefined) payload["enabled"] = settings.enabled;
+    if (settings.maxVersions !== undefined) payload["maxVersions"] = settings.maxVersions;
+    return toBucketVersioningResult(await this.call("set-bucket-versioning", payload));
   }
 
   /**

@@ -46,6 +46,15 @@ export interface Bucket {
    */
   versioning: boolean;
   /**
+   * The most non-current versions a key keeps; **0 keeps them all**.
+   *
+   * Counted per key and not counting the current object, so 3 keeps the object and the three versions
+   * before it. Applied when an upload makes a new version - the oldest beyond the limit go, row and
+   * file - so lowering it takes effect for each key the next time *that key* gets a new version,
+   * rather than pruning the bucket at once.
+   */
+  maxVersions: number;
+  /**
    * Priority the notifications this bucket sends are given, empty when it sets none. Nothing about the
    * bucket depends on it - see
    * {@link import("../modules/esm.js").EuclidEsm.setBucketPriority}.
@@ -511,15 +520,27 @@ export interface ObjectVersions {
   /** The key's own ERN, which every version of it shares. */
   ern: string;
   versioning: boolean;
+  /**
+   * The bucket's version limit as it stands now - 0 for no limit.
+   *
+   * Worth reading beside `versions`: a listing shorter than the keys' history is not a listing that
+   * lost anything, it is the limit having pruned the oldest when the newest was written.
+   */
+  maxVersions: number;
   total: number;
   versions: ObjectVersion[];
 }
 
-/** A bucket and whether it now keeps the objects an upload replaces. */
+/**
+ * A bucket's versioning after setting it: whether replaced objects are kept, and how many.
+ *
+ * Both come back whichever was asked for, since a request may set one and leave the other as it is.
+ */
 export interface BucketVersioningResult {
   ern: string;
   name: string;
   versioning: boolean;
+  maxVersions: number;
 }
 
 // -- parsers ---------------------------------------------------------------------------------------
@@ -537,6 +558,7 @@ export function toBucket(document: unknown): Bucket {
     internal: flag(document, "internal"),
     stopped: flag(document, "stopped"),
     versioning: flag(document, "versioning"),
+    maxVersions: number(document, "maxVersions"),
     priority: text(document, "priority"),
     created: text(document, "created"),
     modified: text(document, "modified"),
@@ -671,6 +693,7 @@ export function toObjectVersions(document: unknown): ObjectVersions {
     key: text(document, "key"),
     ern: text(document, "ern"),
     versioning: flag(document, "versioning"),
+    maxVersions: number(document, "maxVersions"),
     total: number(document, "total"),
     versions: documents(document, "versions").map(toObjectVersion),
   };
@@ -681,6 +704,7 @@ export function toBucketVersioningResult(document: unknown): BucketVersioningRes
     ern: text(document, "ern"),
     name: text(document, "name"),
     versioning: flag(document, "versioning"),
+    maxVersions: number(document, "maxVersions"),
   };
 }
 

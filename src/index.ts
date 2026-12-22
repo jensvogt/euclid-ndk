@@ -520,6 +520,7 @@ export {
   PROBLEM_UNREADABLE,
   parseBucketEvent,
   type AttributeOptions,
+  type BucketVersioningOptions,
   type CopyBucketOptions,
   type CountBucketsOptions,
   type DeleteBucketOptions,
