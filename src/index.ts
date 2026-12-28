@@ -163,6 +163,8 @@ export type {
 } from "./dto/emm.js";
 export type {
   CreateTopicResult,
+  EmailDeliveries,
+  EmailDelivery,
   ResendResult,
   Topic,
   TopicMessage,
@@ -255,9 +257,11 @@ export type {
   DeleteObjectsResult,
   DisableEncryptionResult,
   EnableEncryptionResult,
+  DeleteVersionResult,
   EsmObject,
   LifecycleRule,
   ObjectAttribute,
+  ObjectCount,
   ObjectLifecycle,
   ObjectListing,
   ObjectProblem,
@@ -379,7 +383,16 @@ export {
   type CreateKeyOptions,
 } from "./modules/ekm.js";
 export {
+  BUCKET,
+  DEFAULT_EMAIL_LIMIT,
+  EMAIL,
+  EMAIL_FAILED,
+  EMAIL_PENDING,
+  EMAIL_SENDING,
   EuclidEns,
+  SUBSCRIPTION_ACTIVE,
+  SUBSCRIPTION_INACTIVE,
+  type ListEmailsOptions,
   INSTALLATION_RETENTION,
   RETENTION_FOREVER,
   TOPIC_RUNNING,

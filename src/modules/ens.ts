@@ -45,6 +45,7 @@ import {
   toTopicMaxMessageLengthResult,
   toTopicMetadata,
   toTopicRetentionResult,
+  toEmailDeliveries,
   toResendResult,
   toTopicDeleteAfterDeliveryResult,
   toTopicStateResult,
@@ -57,6 +58,7 @@ import {
   type TopicMessageCount,
   type TopicMetadata,
   type TopicRetentionResult,
+  type EmailDeliveries,
   type ResendResult,
   type TopicDeleteAfterDeliveryResult,
   type TopicStateResult,
@@ -67,6 +69,40 @@ import { listPayload, ModuleClient, pagePayload, type ListOptions, type PageOpti
 import type { EuclidSession } from "./eam.js";
 
 export const TARGET = "ens";
+
+/**
+ * What a topic delivers to, beyond a queue.
+ *
+ * {@link import("../dto/com.js").QUEUE} is the original and still the ordinary one. {@link BUCKET}
+ * writes each message into an ESM bucket as an object, for a topic whose messages are a record rather
+ * than work. {@link EMAIL} sends one, and is the one whose target is **not a euclid resource**: its
+ * `targetErn` is an email address, checked against what the installation allows when the subscription
+ * is made rather than at every send, so an address that could never be delivered to is refused once
+ * instead of failing quietly forever.
+ */
+export const BUCKET = "ESM";
+export const EMAIL = "EMAIL";
+
+/** What a subscription's `status` reads as. */
+export const SUBSCRIPTION_ACTIVE = "ACTIVE";
+/** Nothing is delivered to the target, and nothing is kept for it either - see setSubscriptionStatus. */
+export const SUBSCRIPTION_INACTIVE = "INACTIVE";
+
+/** What an email delivery's `status` reads as. A send that succeeded is not kept. */
+export const EMAIL_PENDING = "PENDING";
+export const EMAIL_SENDING = "SENDING";
+export const EMAIL_FAILED = "FAILED";
+
+/** How many email records a listing answers with unless it asks for another number. */
+export const DEFAULT_EMAIL_LIMIT = 100;
+
+/** Which of a topic's email deliveries to list, and how many. */
+export interface ListEmailsOptions {
+  /** {@link EMAIL_PENDING}, {@link EMAIL_SENDING} or {@link EMAIL_FAILED}; all three when left out. */
+  status?: string;
+  /** 1 to 1000; the server clamps anything outside that rather than refusing it. */
+  limit?: number;
+}
 
 /** The largest message a topic accepts, in bytes, unless it is given a limit of its own. */
 export const DEFAULT_MAX_MESSAGE_LENGTH = 1024 * 1024;
@@ -475,18 +511,93 @@ export class EuclidEns extends ModuleClient {
   // -- subscriptions ---------------------------------------------------------------------------
 
   /**
-   * Delivers a topic's messages onward to a queue from now on.
+   * Delivers a topic's messages onward from now on - to a queue, a bucket, or an email address.
    *
-   * Only {@link QUEUE} is a target type so far, so `targetErn` names an EQS queue. A message published
-   * before this call is not delivered retrospectively - a subscription says what happens next.
+   * What `targetErn` is depends on `targetType`: {@link QUEUE} names an EQS queue, {@link BUCKET} an
+   * ESM bucket that each message is written into as an object, and {@link EMAIL} an **email address**,
+   * which is the one target that is not a euclid resource at all. An address is checked against what
+   * the installation allows when the subscription is made rather than at every send, so one that could
+   * never be delivered to is refused here rather than failing quietly later.
    *
-   * Not idempotent: a second call registers a second subscription and the queue then receives every
+   * A message published before this call is not delivered retrospectively - a subscription says what
+   * happens next.
+   *
+   * `filter` narrows which messages reach the target: an attribute name to a regular expression its
+   * **whole** value has to match, and every named attribute has to match for the message to go. Empty -
+   * the default - delivers everything. It can be changed afterwards with
+   * {@link setSubscriptionFilter}.
+   *
+   * Not idempotent: a second call registers a second subscription and the target then receives every
    * message twice, so a caller that may run twice checks {@link listSubscriptions} first.
    */
-  async subscribe(topicErn: string, targetErn: string, targetType = QUEUE): Promise<SubscribeResult> {
-    return toSubscribeResult(
-      await this.call("subscribe", { sourceErn: topicErn, type: targetType, targetErn }),
-    );
+  async subscribe(
+    topicErn: string,
+    targetErn: string,
+    targetType = QUEUE,
+    filter?: Record<string, string>,
+  ): Promise<SubscribeResult> {
+    const payload: Record<string, unknown> = { sourceErn: topicErn, type: targetType, targetErn };
+    // Left out unless named, so a subscription that filters nothing is the request an older server
+    // already understood.
+    if (filter !== undefined) payload["filter"] = filter;
+    return toSubscribeResult(await this.call("subscribe", payload));
+  }
+
+  /**
+   * Holds or resumes one subscription's deliveries.
+   *
+   * `INACTIVE` stops messages reaching this target while leaving every other subscription of the topic
+   * alone - which is the difference from {@link stopTopic}, where the topic holds everything for all of
+   * them. Nothing is kept for an inactive subscription either: a message published while it is off is
+   * delivered to the others and not to this one, and turning it back on does not replay what it missed.
+   * {@link resendMessages} is what does.
+   *
+   * @param ern the subscription's own ERN, as {@link subscribe} answered with
+   * @param status {@link SUBSCRIPTION_ACTIVE} or {@link SUBSCRIPTION_INACTIVE}; anything else is
+   *   refused rather than read as one of them
+   */
+  async setSubscriptionStatus(ern: string, status: string): Promise<Subscription> {
+    return toSubscription(await this.call("set-subscription-status", { ern, status }));
+  }
+
+  /**
+   * Changes which of a topic's messages reach one target.
+   *
+   * The filter is an attribute name to a regular expression its **whole** value has to match, and every
+   * named attribute has to match for a message to be delivered - so naming two attributes narrows
+   * twice rather than either-or. A message missing a named attribute does not match.
+   *
+   * **`{}` removes the filter**, which is how a subscription goes back to delivering everything; it is
+   * a value here rather than an omission. The whole filter is replaced rather than merged, so changing
+   * one entry means sending the ones that stay.
+   *
+   * The server refuses an expression it cannot compile rather than storing a filter that silently
+   * matches nothing.
+   */
+  async setSubscriptionFilter(ern: string, filter: Record<string, string>): Promise<Subscription> {
+    return toSubscription(await this.call("set-subscription-filter", { ern, filter }));
+  }
+
+  /**
+   * The emails a topic has pending or failed, newest first.
+   *
+   * The delivery log of its `EMAIL` subscriptions rather than its messages: one message to three
+   * addresses is three records. **A send that succeeded is not kept**, so an empty answer is the
+   * ordinary state of a topic whose mail is going out - this is where a backlog or a failure shows,
+   * not a history.
+   *
+   * `attempts` and `lastError` are what make a failure legible: how often it has been tried, and what
+   * the mail server said the last time.
+   *
+   * @param topicErn the topic whose deliveries to read
+   * @param options one status to narrow to, and how many records - 1 to 1000, the server's own default
+   *   being {@link DEFAULT_EMAIL_LIMIT}
+   */
+  async listEmails(topicErn: string, options: ListEmailsOptions = {}): Promise<EmailDeliveries> {
+    const payload: Record<string, unknown> = { topicErn };
+    if (options.status) payload["status"] = options.status;
+    if (options.limit !== undefined) payload["limit"] = options.limit;
+    return toEmailDeliveries(await this.call("list-emails", payload));
   }
 
   /**

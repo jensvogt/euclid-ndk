@@ -660,6 +660,49 @@ describe("session refresh", () => {
 
 // -- namespace scoping --------------------------------------------------------------------------------
 
+describe("namespaces", () => {
+  it("reads one by account and name, or by its ERN", async () => {
+    prepared();
+    gateway.answer("eam", "get-namespace", {
+      namespace: {
+        accountId: "000000000000",
+        name: "development",
+        ern: "ern:eam:namespace/development",
+        description: "the development namespace",
+      },
+    });
+
+    const session = await Euclid.forServer(gateway.baseUrl).login("jens", "secret");
+
+    const byName = await session.getNamespace("000000000000", "development");
+    assert.deepEqual(gateway.last().json(), { accountId: "000000000000", name: "development" });
+    assert.equal(byName.description, "the development namespace");
+
+    // Either the pair or the ERN, never a mixture: an accountId with no name is the server's mistake
+    // to refuse rather than this client's to guess at.
+    await session.getNamespace("ern:eam:namespace/development");
+    assert.deepEqual(gateway.last().json(), { ern: "ern:eam:namespace/development" });
+    session.close();
+  });
+
+  it("answers a namespace the caller may not see as a miss", async () => {
+    // Deliberately the same answer as one that does not exist, so that asking cannot be used to find
+    // out which namespaces an account has.
+    prepared();
+    gateway.answer("eam", "get-namespace", { error: "Namespace not found, ern: ern:eam:namespace/theirs" }, 404);
+
+    const session = await Euclid.forServer(gateway.baseUrl).login("jens", "secret");
+    await assert.rejects(
+      () => session.getNamespace("ern:eam:namespace/theirs"),
+      (error: EuclidServiceError) => {
+        assert.deepEqual([error.action, error.status], ["get-namespace", 404]);
+        return true;
+      },
+    );
+    session.close();
+  });
+});
+
 describe("identities and accounts", () => {
   it("renames a user, and leaves the application refusal to the server", async () => {
     prepared();

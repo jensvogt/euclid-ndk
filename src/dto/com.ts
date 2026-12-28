@@ -9,7 +9,7 @@
  * because both are saying the same thing: messages from this source go to that target from now on.
  */
 
-import { object, text } from "./json.js";
+import { object, stringMap, text } from "./json.js";
 
 /**
  * What a message is delivered at, and the only three values euclid accepts.
@@ -145,6 +145,22 @@ export interface Subscription {
   sourceErn: string;
   type: string;
   targetErn: string;
+  /**
+   * `ACTIVE`, or `INACTIVE` while nothing is delivered to the target - see
+   * {@link import("../modules/ens.js").EuclidEns.setSubscriptionStatus}.
+   *
+   * An ENS subscription's own. ESM's rows carry no status, so one read from a bucket subscription is
+   * empty rather than wrong: there is nothing there to report.
+   */
+  status: string;
+  /**
+   * Message attribute name to the regular expression its **whole** value has to match. Empty delivers
+   * everything, which is what a subscription with no filter does - see
+   * {@link import("../modules/ens.js").EuclidEns.setSubscriptionFilter}.
+   *
+   * An ENS subscription's own, as `status` is.
+   */
+  filter: Record<string, string>;
   created: string;
   modified: string;
 }
@@ -163,6 +179,8 @@ export function toSubscription(document: unknown): Subscription {
     sourceErn: text(document, "sourceErn"),
     type: text(document, "type"),
     targetErn: text(document, "targetErn"),
+    status: text(document, "status"),
+    filter: stringMap(document, "filter"),
     created: text(document, "created"),
     modified: text(document, "modified"),
   };

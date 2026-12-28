@@ -57,6 +57,8 @@ import {
   type BucketLifecycle,
   type BucketStateResult,
   type BucketVersioningResult,
+  type DeleteVersionResult,
+  type ObjectCount,
   type ObjectLifecycle,
   type ObjectVersions,
   type SetBucketPriorityResult,
@@ -87,6 +89,8 @@ import {
   toBucketLifecycle,
   toBucketStateResult,
   toBucketVersioningResult,
+  toDeleteVersionResult,
+  toObjectCount,
   toObjectLifecycle,
   toObjectVersions,
   toSetBucketPriorityResult,
@@ -761,17 +765,30 @@ export class EuclidEsm extends ModuleClient {
    * `includeDirectories` counts the zero-byte markers that stand for "directories" here too.
    */
   async countObjects(bucketErn: string, options: CountObjectsOptions = {}): Promise<number> {
-    return this.numberOf(
-      "count-objects",
-      withMatch(
-        {
-          ern: bucketErn,
-          prefix: options.prefix ?? "",
-          includeDirectories: options.includeDirectories ?? false,
-        },
-        options.matchType,
+    return (await this.countObjectsDetailed(bucketErn, options)).count;
+  }
+
+  /**
+   * The same count, with where the figure came from.
+   *
+   * `source` is `counter` when the answer is the bucket's own running total and `count` when the
+   * objects were actually counted - one read against a scan. Only a count of the whole bucket can use
+   * the counter, so narrowing by a prefix, a match type or the directory markers is what makes this
+   * the expensive kind, and this is how a caller can tell which it just paid for.
+   */
+  async countObjectsDetailed(bucketErn: string, options: CountObjectsOptions = {}): Promise<ObjectCount> {
+    return toObjectCount(
+      await this.call(
+        "count-objects",
+        withMatch(
+          {
+            ern: bucketErn,
+            prefix: options.prefix ?? "",
+            includeDirectories: options.includeDirectories ?? false,
+          },
+          options.matchType,
+        ),
       ),
-      "count",
     );
   }
 
@@ -782,12 +799,12 @@ export class EuclidEsm extends ModuleClient {
    * kept by {@link setBucketVersioning} is removed, since nothing else ever removes one. Without it the
    * key goes, versions and all.
    */
-  async deleteObject(ern: string, versionId = ""): Promise<void> {
+  async deleteObject(ern: string, versionId = ""): Promise<DeleteVersionResult> {
     const payload: Record<string, unknown> = { ern };
     // Left out unless named: an empty version on the wire would read as "this version", and the
     // server would look for one with no id.
     if (versionId) payload["versionId"] = versionId;
-    await this.call("delete-object", payload);
+    return toDeleteVersionResult(await this.call("delete-object", payload));
   }
 
   /**

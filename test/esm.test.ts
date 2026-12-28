@@ -776,6 +776,70 @@ describe("archiving", () => {
   });
 });
 
+describe("counting and reading back", () => {
+  it("says whether a count came from the counter or an actual count", async () => {
+    gateway.answer("esm", "count-objects", {
+      ern: BUCKET,
+      prefix: "",
+      includeDirectories: false,
+      count: 412,
+      source: "counter",
+    });
+
+    // The plain call still answers the number alone.
+    assert.equal(await esm.countObjects(BUCKET), 412);
+
+    const whole = await esm.countObjectsDetailed(BUCKET);
+    // One read of the bucket's own running total, which only a count of the whole bucket can use.
+    assert.deepEqual([whole.count, whole.source], [412, "counter"]);
+
+    gateway.answer("esm", "count-objects", {
+      ern: BUCKET,
+      prefix: "reports/",
+      includeDirectories: false,
+      count: 17,
+      source: "count",
+    });
+    const narrowed = await esm.countObjectsDetailed(BUCKET, { prefix: "reports/" });
+    // Narrowing makes it a scan, and this is how a caller can tell which it just paid for.
+    assert.deepEqual([narrowed.count, narrowed.source], [17, "count"]);
+  });
+
+  it("reports when an object was last read", async () => {
+    // What a lifecycle rule's archiveAfterDays is measured from, which is why a rule does not archive
+    // what is being used.
+    gateway.answer("esm", "list-objects", {
+      total: 1,
+      objects: [{ ern: "x", bucketErn: BUCKET, key: "q3.pdf", lastAccessed: "2026-12-20T08:00:00Z" }],
+    });
+
+    const [object] = (await esm.listObjects(BUCKET)).items;
+    assert.equal(object?.lastAccessed, "2026-12-20T08:00:00Z");
+  });
+
+  it("says which version is current after one is deleted", async () => {
+    // A non-current version goes and the key reads as it did...
+    gateway.answer("esm", "delete-object", {
+      ern: `${BUCKET}/q3.pdf`,
+      versionId: "v-1",
+      currentVersionId: "v-3",
+    });
+
+    const other = await esm.deleteObject(`${BUCKET}/q3.pdf`, "v-1");
+    assert.deepEqual(gateway.last().json(), { ern: `${BUCKET}/q3.pdf`, versionId: "v-1" });
+    assert.equal(other.currentVersionId, "v-3");
+
+    // ...while deleting the current one promotes the newest version left, and this says which.
+    gateway.answer("esm", "delete-object", {
+      ern: `${BUCKET}/q3.pdf`,
+      versionId: "v-3",
+      currentVersionId: "v-2",
+    });
+    const promoted = await esm.deleteObject(`${BUCKET}/q3.pdf`, "v-3");
+    assert.deepEqual([promoted.versionId, promoted.currentVersionId], ["v-3", "v-2"]);
+  });
+});
+
 // -- versioning -----------------------------------------------------------------------------------
 
 describe("versioning", () => {

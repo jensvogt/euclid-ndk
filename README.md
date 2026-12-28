@@ -327,7 +327,7 @@ calls scopes the second one.
 | `setBucketPriority` | the priority the notifications this bucket sends are given |
 | `listObjects`, `copyObject`, `moveObject`, `renameObject`, `deleteObject`, `deleteObjects` | objects - the whole subtree, or one level with `delimiter: "/"` |
 | `existsObject` | whether an object is there - and a thrown error, not `false`, when that could not be told |
-| `countObjects`, `getObjectCount`, `getObjectSize` | how many there are, under a prefix or matching an expression; and how large one is |
+| `countObjects`, `countObjectsDetailed`, `getObjectCount`, `getObjectSize` | how many there are, where that figure came from, and how large one is |
 | `archiveObject`, `restoreObject` | moving one object's bytes into an archive, and bringing them back |
 | `getBucketLifecycle`, `setBucketLifecycle`, `deleteBucketLifecycle` | what a bucket archives on its own |
 | `stopBucket`, `startBucket` | holding a bucket's event notifications, and letting them go |
@@ -383,7 +383,16 @@ A regular expression is MongoDB's (PCRE) and unanchored; one starting with `^` a
 by the key index, any other looks at every key in the bucket. `delimiter` lists one level instead of the
 subtree: the level has to end in `/`, and a match type other than `PREFIX` is refused, since a level is a
 path rather than a search. `countObjects` without a prefix is answered from the bucket's running totals
-rather than counted - one read instead of seconds on a bucket of millions.
+rather than counted - one read instead of seconds on a bucket of millions. `countObjectsDetailed` is the
+same count with `source` beside it, `counter` or `count`, which is how a caller can tell which of the two
+it just paid for rather than inferring it from the request it sent.
+
+`Object.lastAccessed` is when an object was last read - what a lifecycle rule's `archiveAfterDays` is
+measured from, and the reason a rule does not archive what is being used.
+
+`deleteObject` answers with `currentVersionId`, worth reading when a version was named: deleting a
+non-current version changes nothing about the key, while deleting the **current** one promotes the newest
+version left - row, file and lifecycle state - and that field says which it is.
 
 `copyBucket` answers at once with the new bucket and a job id: the bucket is created there and then, beside
 the source, with its key, versioning, lifecycle rules, priority and tags, and its objects follow in the

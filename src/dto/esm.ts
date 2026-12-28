@@ -98,6 +98,11 @@ export interface EsmObject {
    * before versioning was turned on may not.
    */
   versionId: string;
+  /**
+   * When the object was last read, which is what a lifecycle rule's `archiveAfterDays` is measured
+   * from - the reason a rule does not archive what is being used.
+   */
+  lastAccessed: string;
   created: string;
   modified: string;
 }
@@ -532,6 +537,37 @@ export interface ObjectVersions {
 }
 
 /**
+ * What deleting one version came to, and which version the key answers with now.
+ *
+ * `currentVersionId` is the point of reading it. Deleting a *non-current* version changes nothing about
+ * the key, so it comes back as whatever was current already; deleting the **current** one promotes the
+ * newest version left - row, file and lifecycle state - and this says which that is. It is empty only
+ * when the key has no current object left at all.
+ */
+/**
+ * How many objects matched, and where the figure came from.
+ *
+ * `source` is `counter` when the answer is the bucket's own running total - which only a count of the
+ * whole bucket can use - and `count` when the objects were actually counted. The first is one read and
+ * the second is a scan, so a caller counting a prefix on a large bucket is paying for the second
+ * whether or not it knows.
+ */
+export interface ObjectCount {
+  ern: string;
+  prefix: string;
+  matchType: string;
+  includeDirectories: boolean;
+  count: number;
+  source: string;
+}
+
+export interface DeleteVersionResult {
+  ern: string;
+  versionId: string;
+  currentVersionId: string;
+}
+
+/**
  * A bucket's versioning after setting it: whether replaced objects are kept, and how many.
  *
  * Both come back whichever was asked for, since a request may set one and leave the other as it is.
@@ -581,6 +617,7 @@ export function toEsmObject(document: unknown): EsmObject {
     lifecycleState: text(document, "lifecycleState") || "STANDARD",
     restoredUntil: text(document, "restoredUntil"),
     versionId: text(document, "versionId"),
+    lastAccessed: text(document, "lastAccessed"),
     created: text(document, "created"),
     modified: text(document, "modified"),
   };
@@ -670,6 +707,25 @@ export function toCopyJob(document: unknown): CopyJob {
 
 export function toSetBucketInternalResult(document: unknown): SetBucketInternalResult {
   return { ern: text(document, "ern"), name: text(document, "name"), internal: flag(document, "internal") };
+}
+
+export function toObjectCount(document: unknown): ObjectCount {
+  return {
+    ern: text(document, "ern"),
+    prefix: text(document, "prefix"),
+    matchType: text(document, "matchType"),
+    includeDirectories: flag(document, "includeDirectories"),
+    count: number(document, "count"),
+    source: text(document, "source"),
+  };
+}
+
+export function toDeleteVersionResult(document: unknown): DeleteVersionResult {
+  return {
+    ern: text(document, "ern"),
+    versionId: text(document, "versionId"),
+    currentVersionId: text(document, "currentVersionId"),
+  };
 }
 
 export function toObjectVersion(document: unknown): ObjectVersion {

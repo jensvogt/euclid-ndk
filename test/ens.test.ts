@@ -18,7 +18,12 @@ import {
   INSTALLATION_RETENTION,
   PRIORITY_HIGH,
   RETENTION_FOREVER,
+  BUCKET,
+  EMAIL,
+  EMAIL_FAILED,
   QUEUE as QUEUE_TYPE,
+  SUBSCRIPTION_ACTIVE,
+  SUBSCRIPTION_INACTIVE,
   TOPIC_RUNNING,
   TOPIC_STOPPED,
   ENDS_WITH,
@@ -555,6 +560,137 @@ describe("changing a published message", () => {
 });
 
 // -- subscriptions ----------------------------------------------------------------------------------
+
+describe("email and bucket subscriptions", () => {
+  it("subscribes an address, which is not a euclid resource", async () => {
+    gateway.answer("ens", "subscribe", {
+      ern: "ern:ens:subscription/2",
+      sourceErn: TOPIC,
+      type: "EMAIL",
+      targetErn: "ops@example.com",
+      status: "ACTIVE",
+    });
+
+    const subscribed = await ens.subscribe(TOPIC, "ops@example.com", EMAIL);
+
+    // targetErn is an address rather than an ERN - the one target that is not a euclid resource, and
+    // the reason the server checks it against what the installation allows when it is subscribed.
+    assert.deepEqual(gateway.last().json(), {
+      sourceErn: TOPIC,
+      type: "EMAIL",
+      targetErn: "ops@example.com",
+    });
+    assert.equal(subscribed.type, EMAIL);
+  });
+
+  it("subscribes a bucket, and carries a filter only when given one", async () => {
+    gateway.answer("ens", "subscribe", { ern: "ern:ens:subscription/3", sourceErn: TOPIC, type: "ESM" });
+
+    await ens.subscribe(TOPIC, "ern:esm:bucket/audit", BUCKET, { tenant: "acme" });
+    assert.deepEqual(gateway.last().json(), {
+      sourceErn: TOPIC,
+      type: "ESM",
+      targetErn: "ern:esm:bucket/audit",
+      filter: { tenant: "acme" },
+    });
+
+    // Not sent when it was not named, so a subscription that filters nothing is the request an older
+    // server already understood.
+    await ens.subscribe(TOPIC, "ern:esm:bucket/audit", BUCKET);
+    assert.ok(!("filter" in gateway.last().json()));
+  });
+
+  it("holds one subscription without touching the others", async () => {
+    gateway.answer("ens", "set-subscription-status", {
+      ern: "ern:ens:subscription/1",
+      sourceErn: TOPIC,
+      type: "SQS",
+      status: "INACTIVE",
+    });
+
+    const held = await ens.setSubscriptionStatus("ern:ens:subscription/1", SUBSCRIPTION_INACTIVE);
+
+    assert.deepEqual(gateway.last().json(), { ern: "ern:ens:subscription/1", status: "INACTIVE" });
+    // Unlike stopTopic, which holds everything for every subscriber: this one target stops and
+    // nothing is kept for it, so turning it back on does not replay what it missed.
+    assert.equal(held.status, SUBSCRIPTION_INACTIVE);
+
+    gateway.answer("ens", "set-subscription-status", { ern: "ern:ens:subscription/1", status: "ACTIVE" });
+    assert.equal((await ens.setSubscriptionStatus("ern:ens:subscription/1", SUBSCRIPTION_ACTIVE)).status, SUBSCRIPTION_ACTIVE);
+  });
+
+  it("replaces a filter, and takes it off with an empty one", async () => {
+    gateway.answer("ens", "set-subscription-filter", {
+      ern: "ern:ens:subscription/1",
+      filter: { tenant: "acme", severity: "high|critical" },
+    });
+
+    const filtered = await ens.setSubscriptionFilter("ern:ens:subscription/1", {
+      tenant: "acme",
+      severity: "high|critical",
+    });
+
+    assert.deepEqual(gateway.last().json(), {
+      ern: "ern:ens:subscription/1",
+      filter: { tenant: "acme", severity: "high|critical" },
+    });
+    // Every named attribute has to match, so two entries narrow twice rather than either-or.
+    assert.deepEqual(Object.keys(filtered.filter).sort(), ["severity", "tenant"]);
+
+    // {} is a value here, not an omission: it is how a subscription goes back to delivering everything.
+    gateway.answer("ens", "set-subscription-filter", { ern: "ern:ens:subscription/1", filter: {} });
+    const open = await ens.setSubscriptionFilter("ern:ens:subscription/1", {});
+    assert.deepEqual(gateway.last().json(), { ern: "ern:ens:subscription/1", filter: {} });
+    assert.deepEqual(open.filter, {});
+  });
+
+  it("reports the status and filter on a listing", async () => {
+    gateway.answer("ens", "list-subscriptions", {
+      total: 1,
+      subscriptions: [
+        { ern: "ern:ens:subscription/1", sourceErn: TOPIC, type: "SQS", status: "ACTIVE", filter: { tenant: "acme" } },
+      ],
+    });
+
+    const [subscription] = await ens.listSubscriptions(TOPIC);
+    assert.equal(subscription?.status, SUBSCRIPTION_ACTIVE);
+    assert.deepEqual(subscription?.filter, { tenant: "acme" });
+  });
+
+  it("lists what a topic has pending or failed to send", async () => {
+    gateway.answer("ens", "list-emails", {
+      total: 1,
+      emails: [
+        {
+          emailId: "e-1",
+          messageId: "m-1",
+          subscriptionErn: "ern:ens:subscription/2",
+          recipient: "ops@example.com",
+          subject: "order 4711 failed",
+          status: "FAILED",
+          attempts: 3,
+          lastError: "550 mailbox unavailable",
+          created: "2026-12-28T09:00:00Z",
+        },
+      ],
+    });
+
+    const failed = await ens.listEmails(TOPIC, { status: EMAIL_FAILED, limit: 50 });
+
+    assert.deepEqual(gateway.last().json(), { topicErn: TOPIC, status: "FAILED", limit: 50 });
+    // What makes a failure legible: how often it was tried, and what the mail server said last.
+    assert.deepEqual([failed.emails[0]?.attempts, failed.emails[0]?.lastError], [3, "550 mailbox unavailable"]);
+    // One message to three addresses is three records, so the message it came from is named.
+    assert.equal(failed.emails[0]?.messageId, "m-1");
+
+    gateway.answer("ens", "list-emails", { total: 0, emails: [] });
+    const quiet = await ens.listEmails(TOPIC);
+    assert.deepEqual(gateway.last().json(), { topicErn: TOPIC });
+    // A send that succeeded is not kept, so empty is the ordinary state of a topic whose mail is
+    // going out - not a topic that has sent nothing.
+    assert.deepEqual([quiet.total, quiet.emails], [0, []]);
+  });
+});
 
 describe("subscriptions", () => {
   it("subscribes a queue to a topic", async () => {

@@ -11,7 +11,7 @@
  */
 
 import { toVariant, toVariantMap, type Variant } from "./com.js";
-import { flag, number, object, stringMap, text } from "./json.js";
+import { documents, flag, number, object, stringMap, text } from "./json.js";
 
 // -- resources -----------------------------------------------------------------------------------
 
@@ -299,5 +299,59 @@ export function toTopicMessageCount(document: unknown): TopicMessageCount {
     available: number(document, "available"),
     send: number(document, "send"),
     resend: number(document, "resend"),
+  };
+}
+
+/**
+ * One email ENS sent, or tried to, for an `EMAIL` subscription.
+ *
+ * The delivery log rather than the message: `messageId` is the published message this came from, and
+ * `subscriptionErn` the subscription that asked for it, so one message to three addresses is three
+ * records here.
+ *
+ * `attempts` and `lastError` are what make a failure legible - how many times it has been tried and
+ * what the mail server said the last time - which is the whole reason a send that failed is kept rather
+ * than dropped.
+ */
+export interface EmailDelivery {
+  emailId: string;
+  messageId: string;
+  subscriptionErn: string;
+  recipient: string;
+  subject: string;
+  /** `PENDING`, `SENDING` or `FAILED`. A send that succeeded is not kept. */
+  status: string;
+  attempts: number;
+  /** What the mail server said the last time, or empty for one that has not failed yet. */
+  lastError: string;
+  created: string;
+  modified: string;
+}
+
+/** The emails a topic has pending or failed, and how many match. */
+export interface EmailDeliveries {
+  total: number;
+  emails: EmailDelivery[];
+}
+
+export function toEmailDelivery(document: unknown): EmailDelivery {
+  return {
+    emailId: text(document, "emailId"),
+    messageId: text(document, "messageId"),
+    subscriptionErn: text(document, "subscriptionErn"),
+    recipient: text(document, "recipient"),
+    subject: text(document, "subject"),
+    status: text(document, "status"),
+    attempts: number(document, "attempts"),
+    lastError: text(document, "lastError"),
+    created: text(document, "created"),
+    modified: text(document, "modified"),
+  };
+}
+
+export function toEmailDeliveries(document: unknown): EmailDeliveries {
+  return {
+    total: number(document, "total"),
+    emails: documents(document, "emails").map(toEmailDelivery),
   };
 }

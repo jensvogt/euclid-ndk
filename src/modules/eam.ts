@@ -952,6 +952,25 @@ export class EuclidSession {
     return toNamespace((response as { namespace?: unknown }).namespace);
   }
 
+  /**
+   * One namespace, by its account and name or by its ERN.
+   *
+   * A namespace the caller may not see is answered exactly like one that does not exist, so that asking
+   * cannot be used to find out which namespaces an account has - the 404 is the whole answer either way,
+   * and tells a missing namespace from one somebody else's grants cover.
+   *
+   * @param accountIdOrErn the account the namespace belongs to, or - with no `name` - the namespace's
+   *   own ERN
+   * @param name the namespace's name, required when an account was named and refused without one
+   */
+  async getNamespace(accountIdOrErn: string, name = ""): Promise<Namespace> {
+    // Either pair or the ERN, never a mixture: the server reads an accountId without a name as a
+    // mistake rather than guessing which namespace of that account was meant.
+    const payload = name ? { accountId: accountIdOrErn, name } : { ern: accountIdOrErn };
+    const response = await this.call("get-namespace", payload);
+    return toNamespace((response as { namespace?: unknown }).namespace);
+  }
+
   /** One page of an account's namespaces, and how many exist in total. */
   async listNamespaces(accountId: string, options: ListOptions = {}): Promise<Page<Namespace>> {
     const payload = { accountId, ...listPayload(options, "name") };
