@@ -312,6 +312,10 @@ export function toTopicMessageCount(document: unknown): TopicMessageCount {
  * `attempts` and `lastError` are what make a failure legible - how many times it has been tried and
  * what the mail server said the last time - which is the whole reason a send that failed is kept rather
  * than dropped.
+ *
+ * Two of the times are **conditional, and empty rather than absent**: a field this SDK did not get reads
+ * as `""`, so a column showing one shows nothing instead of showing a wrong date. Which of them is there
+ * follows from `status`, and is worth reading before a UI promises either on every row.
  */
 export interface EmailDelivery {
   emailId: string;
@@ -325,7 +329,23 @@ export interface EmailDelivery {
   /** What the mail server said the last time, or empty for one that has not failed yet. */
   lastError: string;
   created: string;
-  modified: string;
+  /**
+   * When a `PENDING` email may be tried again - and **empty on any other status**.
+   *
+   * A `SENDING` one has the field stored, as the end of the claim the sending instance holds, but the
+   * server does not report it: when that email next moves is a matter of its claim lapsing rather than of
+   * a time anybody scheduled, and showing the two in one column would read as a retry that was planned. A
+   * `FAILED` one is not tried again at all.
+   */
+  nextAttemptAt: string;
+  /**
+   * When a `FAILED` email stops being kept - and **empty on any other status**, since nothing is scheduled
+   * to remove an email that may still go out.
+   *
+   * It is also empty on a failed email from before euclid recorded it, which is one that will be kept
+   * until something removes it rather than one expiring now.
+   */
+  expireAt: string;
 }
 
 /** The emails a topic has pending or failed, and how many match. */
@@ -345,7 +365,10 @@ export function toEmailDelivery(document: unknown): EmailDelivery {
     attempts: number(document, "attempts"),
     lastError: text(document, "lastError"),
     created: text(document, "created"),
-    modified: text(document, "modified"),
+    // Both are sent only on the status that has one - see EmailDelivery. There is no `modified`: an
+    // email is written once and then claimed, and the server has never sent one.
+    nextAttemptAt: text(document, "nextAttemptAt"),
+    expireAt: text(document, "expireAt"),
   };
 }
 

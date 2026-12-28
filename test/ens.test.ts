@@ -21,6 +21,7 @@ import {
   BUCKET,
   EMAIL,
   EMAIL_FAILED,
+  EMAIL_PENDING,
   QUEUE as QUEUE_TYPE,
   SUBSCRIPTION_ACTIVE,
   SUBSCRIPTION_INACTIVE,
@@ -671,6 +672,7 @@ describe("email and bucket subscriptions", () => {
           attempts: 3,
           lastError: "550 mailbox unavailable",
           created: "2026-12-28T09:00:00Z",
+          expireAt: "2027-01-27T09:00:00Z",
         },
       ],
     });
@@ -682,6 +684,27 @@ describe("email and bucket subscriptions", () => {
     assert.deepEqual([failed.emails[0]?.attempts, failed.emails[0]?.lastError], [3, "550 mailbox unavailable"]);
     // One message to three addresses is three records, so the message it came from is named.
     assert.equal(failed.emails[0]?.messageId, "m-1");
+    // A failed email is not tried again, so it carries when it stops being kept and no next attempt.
+    assert.deepEqual([failed.emails[0]?.expireAt, failed.emails[0]?.nextAttemptAt], ["2027-01-27T09:00:00Z", ""]);
+
+    gateway.answer("ens", "list-emails", {
+      total: 2,
+      emails: [
+        // What the server actually sends per status: the retry time on a pending one...
+        { emailId: "e-2", status: "PENDING", attempts: 0, nextAttemptAt: "2026-12-28T09:05:00Z" },
+        // ...and on a sending one nothing, though the field is stored as the end of its claim: when
+        // that email next moves is its claim lapsing rather than a retry anybody scheduled.
+        { emailId: "e-3", status: "SENDING", attempts: 1 },
+      ],
+    });
+    const inFlight = await ens.listEmails(TOPIC, { status: EMAIL_PENDING });
+
+    assert.deepEqual(gateway.last().json(), { topicErn: TOPIC, status: "PENDING" });
+    assert.equal(inFlight.emails[0]?.nextAttemptAt, "2026-12-28T09:05:00Z");
+    // Empty rather than absent, so a "next attempt" column shows nothing instead of a wrong date -
+    // and nothing is scheduled to remove an email that may still go out.
+    assert.deepEqual([inFlight.emails[1]?.nextAttemptAt, inFlight.emails[1]?.expireAt], ["", ""]);
+    assert.equal(inFlight.emails[0]?.expireAt, "");
 
     gateway.answer("ens", "list-emails", { total: 0, emails: [] });
     const quiet = await ens.listEmails(TOPIC);

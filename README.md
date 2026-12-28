@@ -705,7 +705,9 @@ instrumentation says so rather than leaving the server to guess from a rate.
 | `setTopicRetention`, `setTopicMaxMessageLength`, `setTopicDeleteAfterDelivery` | how long a published message is kept, how large it may be, and whether it is kept at all |
 | `publishMessage`, `listMessages`, `getMessageCount` | messages |
 | `getMessageAttribute`, `setMessageAttribute`, `updateMessageBody` | one published message at a time |
-| `subscribe`, `listSubscriptions`, `unsubscribe` | delivery onward to a queue |
+| `subscribe`, `listSubscriptions`, `unsubscribe` | delivery onward to a queue, a topic or an email address |
+| `setSubscriptionStatus`, `setSubscriptionFilter` | holding one subscription's delivery, and narrowing what it is sent |
+| `listEmails` | what an `EMAIL` subscription has pending or failed to send |
 | `metrics` | ENS's own metrics |
 
 `setTopicDeleteAfterDelivery` is the other answer to the problem retention solves, and the tighter one: a
@@ -803,6 +805,42 @@ the rule in force when it arrived, and lowering the limit is not a reason to go 
 One wire asymmetry is reproduced rather than papered over: an attribute's name travels as `name` in
 most of EQS and as `key` throughout ENS, so a request this SDK builds matches what euclid-cli and
 euclid-jdk send.
+
+### Email deliveries
+
+A subscription whose `targetType` is `EMAIL` delivers into an outbox rather than onto the EventBus, and
+`listEmails` is how to read it:
+
+```ts
+import { EMAIL_FAILED, EMAIL_PENDING } from "euclid-ndk";
+
+const failed = await ens.listEmails(topicErn, { status: EMAIL_FAILED, limit: 50 });
+for (const email of failed.emails) {
+  console.log(email.recipient, email.attempts, email.lastError, email.expireAt);
+}
+```
+
+A send that **succeeded is not kept**, so an empty answer is the ordinary state of a topic whose mail is
+going out rather than a topic that has sent nothing. One published message to three addresses is three
+records, each naming the `messageId` it came from and the `subscriptionErn` that asked for it. `status` is
+`PENDING`, `SENDING` or `FAILED`, and `limit` is clamped server-side to 1-1000 (100 unless said).
+
+Two of the times are **conditional, and come back empty rather than absent** - so a column showing one shows
+nothing instead of a wrong date:
+
+| Field | Sent for |
+| --- | --- |
+| `nextAttemptAt` | `PENDING` only: when it may be tried again |
+| `expireAt` | `FAILED` only: when it stops being kept |
+
+A `SENDING` email has `nextAttemptAt` stored as the end of the claim its sending instance holds, and the
+server deliberately does not report it: when that email next moves is a matter of the claim lapsing rather
+than of a retry anybody scheduled. A `FAILED` one is not tried again at all. Nothing is scheduled to remove
+an email that may still go out, which is why `expireAt` is empty on the other two - and empty on a failed
+email from before euclid recorded it, which is one kept until something removes it rather than one expiring
+now.
+
+There is no `modified`: an email is written once and then claimed, and the server has never sent one.
 
 ## What EKM covers
 
