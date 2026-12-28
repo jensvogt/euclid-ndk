@@ -50,6 +50,7 @@ const APPLICATION = {
   artifactKey: "order-service-1.4.0.jar",
   version: "1.4.0",
   md5Sum: "d41d8cd98f00b204e9800998ecf8427e",
+  artifactSize: 48_234_112,
   command: "",
   arguments: ["--server.port=0"],
   environment: { TZ: "Europe/Berlin" },
@@ -573,6 +574,9 @@ describe("running", () => {
     // application deployed before the scope existed has nothing to say about.
     assert.deepEqual(applications[1]?.endpoints, []);
     assert.equal(applications[1]?.minInstances, 0);
+    // 0 bytes is also what an application deployed before euclid recorded the size reads as - not a
+    // zero-byte artifact.
+    assert.deepEqual([applications[0]?.artifactSize, applications[1]?.artifactSize], [48_234_112, 0]);
     assert.deepEqual([applications[1]?.runtimeName, applications[1]?.namespace], ["", ""]);
 
     assert.deepEqual(await eap.listApplications(), applications);
@@ -592,6 +596,136 @@ describe("running", () => {
 
     await eap.deleteApplication("order-service");
     assert.deepEqual(gateway.last().json(), { applicationId: "order-service" });
+  });
+});
+
+describe("job history", () => {
+  const RUN = {
+    runId: "6701f0a9c3b24e0001a1b2c3",
+    instanceId: "order-import-1",
+    node: "worker-01",
+    host: "10.0.0.11:8080",
+    pid: 4711,
+    state: "COMPLETED",
+    startedAt: "2026-12-20T02:00:00Z",
+    endedAt: "2026-12-20T02:04:31Z",
+    elapsedMs: 271_000,
+    exit: "exit code 0",
+  };
+
+  it("reads a job's runs, newest first, with the server's own page", async () => {
+    gateway.answer("eap", "list-job-runs", {
+      applicationId: "order-import",
+      type: TYPE_JOB,
+      total: 128,
+      runs: [RUN, { ...RUN, runId: "6701f0a9c3b24e0001a1b2c2", state: "CRASHED", exit: "exit code 1" }],
+    });
+
+    const history = await eap.listJobRuns("order-import");
+
+    // The default page is sent rather than left out, so what the SDK asks for does not change under a
+    // client when the server's own default does.
+    assert.deepEqual(gateway.last().json(), { applicationId: "order-import", pageSize: 50, pageIndex: 0 });
+    assert.deepEqual(history.runs.map((run) => run.state), ["COMPLETED", "CRASHED"]);
+    assert.equal(history.runs[0]?.runId, "6701f0a9c3b24e0001a1b2c3");
+    assert.equal(history.runs[0]?.elapsedMs, 271_000);
+    assert.equal(history.runs[0]?.exit, "exit code 0");
+    // total is every run on record, not the length of the page - which is what paging through needs.
+    assert.deepEqual([history.total, history.runs.length], [128, 2]);
+  });
+
+  it("takes a page, and 0 for every run on record", async () => {
+    gateway.answer("eap", "list-job-runs", { applicationId: "order-import", type: TYPE_JOB, runs: [], total: 0 });
+
+    await eap.listJobRuns("order-import", { pageSize: 10, pageIndex: 3 });
+    assert.deepEqual(gateway.last().json(), { applicationId: "order-import", pageSize: 10, pageIndex: 3 });
+
+    await eap.listJobRuns("order-import", { pageSize: 0 });
+    assert.deepEqual(gateway.last().json(), { applicationId: "order-import", pageSize: 0, pageIndex: 0 });
+  });
+
+  it("leaves endedAt empty while a run is still going", async () => {
+    gateway.answer("eap", "list-job-runs", {
+      applicationId: "order-import",
+      type: TYPE_JOB,
+      total: 1,
+      // What the server sends for a run in flight: no endedAt, no exit, and elapsedMs measured to now.
+      runs: [{ ...RUN, state: "RUNNING", endedAt: undefined, exit: undefined, elapsedMs: 12_000 }],
+    });
+
+    const run = (await eap.listJobRuns("order-import")).runs[0];
+
+    // Empty rather than a time nobody can read, and elapsedMs is then how long it has been running.
+    assert.deepEqual([run?.state, run?.endedAt, run?.exit], ["RUNNING", "", ""]);
+    assert.equal(run?.elapsedMs, 12_000);
+  });
+
+  it("reads a missing pid as -1 rather than as process zero", async () => {
+    gateway.answer("eap", "list-job-runs", {
+      applicationId: "order-import",
+      type: TYPE_JOB,
+      total: 1,
+      runs: [{ ...RUN, pid: undefined }],
+    });
+
+    assert.equal((await eap.listJobRuns("order-import")).runs[0]?.pid, -1);
+  });
+
+  it("says the type, so an empty history on a process is not a job that never ran", async () => {
+    gateway.answer("eap", "list-job-runs", {
+      applicationId: "order-service",
+      type: TYPE_PROCESS,
+      runs: [],
+      total: 0,
+    });
+
+    const history = await eap.listJobRuns("order-service");
+
+    // History is kept for a JOB and not for a PROCESS: no runs on a PROCESS means "not kept for this
+    // kind of application" rather than "never started".
+    assert.deepEqual([history.type, history.runs, history.total], [TYPE_PROCESS, [], 0]);
+  });
+
+  it("deletes one run by the runId a listing showed", async () => {
+    gateway.answer("eap", "delete-job-run", {
+      applicationId: "order-import",
+      runId: RUN.runId,
+      deleted: true,
+    });
+
+    const deleted = await eap.deleteJobRun("order-import", RUN.runId);
+
+    // By runId rather than instanceId: a job's retries share one slot, so the instance names several rows.
+    assert.deepEqual(gateway.last().json(), { applicationId: "order-import", runId: RUN.runId });
+    assert.deepEqual([deleted.runId, deleted.deleted], [RUN.runId, true]);
+  });
+
+  it("refuses to delete a run that has not ended", async () => {
+    gateway.answer(
+      "eap",
+      "delete-job-run",
+      { error: `Job run ${RUN.runId} is still running; it can be deleted once it has ended` },
+      409,
+    );
+
+    await assert.rejects(
+      () => eap.deleteJobRun("order-import", RUN.runId),
+      (error: EuclidServiceError) => {
+        // 409 rather than 404: the run is there, and its row is what the end of it will close.
+        assert.deepEqual([error.action, error.status], ["delete-job-run", 409]);
+        return true;
+      },
+    );
+  });
+
+  it("clears the history and says how many rows went", async () => {
+    gateway.answer("eap", "clear-job-history", { applicationId: "order-import", removed: 127 });
+
+    const cleared = await eap.clearJobHistory("order-import");
+
+    assert.deepEqual(gateway.last().json(), { applicationId: "order-import" });
+    // 127 of 128: the run firing right now is kept, so its end still has a row to close.
+    assert.deepEqual([cleared.applicationId, cleared.removed], ["order-import", 127]);
   });
 });
 

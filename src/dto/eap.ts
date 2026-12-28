@@ -68,6 +68,13 @@ export interface Application {
    * and the one a redeploy has to differ from.
    */
   md5Sum: string;
+  /**
+   * The size of the artifact as it was deployed, in bytes - what the manager copied to each host, and the
+   * figure worth reading next to {@link md5Sum} when a deployment looks wrong.
+   *
+   * 0 for an application deployed before euclid recorded it, which is not a zero-byte artifact.
+   */
+  artifactSize: number;
   command: string;
   arguments: string[];
   environment: Record<string, string>;
@@ -174,6 +181,80 @@ export interface RebalanceResult {
   applicationId: string;
   rebalancing: boolean;
   instances: number;
+}
+
+/**
+ * One run of a job: when a process started, how long it took and how it ended.
+ *
+ * `runId` is what names this row, and the only field that does: a job that failed and was retried has
+ * several runs sharing one {@link instanceId}, since the slot is the same one each attempt ran in. It is
+ * also what {@link import("../modules/eap.js").EuclidEap.deleteJobRun} takes.
+ *
+ * `endedAt` is **empty while the run is still going**, rather than a time nobody can read - and
+ * `elapsedMs` is then how long it has been running so far rather than how long it took. `state` is
+ * `RUNNING` until the worker reports the end, and after it one of {@link import("../modules/eap.js").RUN_COMPLETED},
+ * `CRASHED`, `OOM_KILLED`, `STOPPED` or `LOST`.
+ *
+ * `exit` is the worker's own words for how the process ended - `"exit code 0"`, `"signal 9 - the kernel's
+ * OOM killer"`. Empty while it runs, and empty from a worker too old to send it, so it is worth showing
+ * when it is there rather than relying on it.
+ *
+ * `pid` is -1 when the worker did not say, which is not a process whose id was zero.
+ */
+export interface JobRun {
+  runId: string;
+  /** The slot the process ran in, shared by every attempt of one firing. */
+  instanceId: string;
+  /** Where it ran: the worker node's name, and the address that node registered with. */
+  node: string;
+  host: string;
+  pid: number;
+  state: string;
+  startedAt: string;
+  /** Empty while the run is still going. */
+  endedAt: string;
+  /** Milliseconds from start to end, or to now while it is still going. */
+  elapsedMs: number;
+  /** How the process ended, in the worker's words. Empty while it runs, and from an older worker. */
+  exit: string;
+}
+
+/**
+ * An application's run history, newest first.
+ *
+ * `type` is reported so that an empty history can be told apart from a job that never ran: history is kept
+ * for a {@link import("../modules/eap.js").TYPE_JOB} and not for a
+ * {@link import("../modules/eap.js").TYPE_PROCESS}, so `runs` being empty on a PROCESS means "not kept for
+ * this kind of application" rather than "never started".
+ *
+ * `total` is every run on record for the application, not the length of this page - that is `runs.length`.
+ * Rows are removed by the server after its retention window (ninety days by default), so a history reaching
+ * back no further than that is not a history that was cleared.
+ */
+export interface JobRuns {
+  applicationId: string;
+  type: string;
+  total: number;
+  runs: JobRun[];
+}
+
+/** One run removed from an application's history, and that it went. */
+export interface DeleteJobRunResult {
+  applicationId: string;
+  runId: string;
+  deleted: boolean;
+}
+
+/**
+ * What clearing a history came to: how many rows went.
+ *
+ * `removed` counts the runs that had **ended**. A run still going is kept, so that the end of it, when the
+ * worker reports it, still has a row to close - which is why clearing the history of a job firing right now
+ * can leave one run behind.
+ */
+export interface JobHistoryCleared {
+  applicationId: string;
+  removed: number;
 }
 
 /**
@@ -496,6 +577,7 @@ export function toApplication(document: unknown): Application {
     artifactKey: text(document, "artifactKey"),
     version: text(document, "version"),
     md5Sum: text(document, "md5Sum"),
+    artifactSize: number(document, "artifactSize"),
     command: text(document, "command"),
     arguments: strings(document, "arguments"),
     environment: stringMap(document, "environment"),
@@ -541,6 +623,44 @@ export function toRebalanceResult(document: unknown): RebalanceResult {
     rebalancing: flag(document, "rebalancing"),
     instances: number(document, "instances"),
   };
+}
+
+export function toJobRun(document: unknown): JobRun {
+  return {
+    runId: text(document, "runId"),
+    instanceId: text(document, "instanceId"),
+    node: text(document, "node"),
+    host: text(document, "host"),
+    // -1 rather than 0: the server sends -1 for a worker that did not say which process it was, and a
+    // missing field defaulting to 0 would read as a process id rather than as nothing.
+    pid: typeof object(document)["pid"] === "number" ? number(document, "pid") : -1,
+    state: text(document, "state"),
+    startedAt: text(document, "startedAt"),
+    endedAt: text(document, "endedAt"),
+    elapsedMs: number(document, "elapsedMs"),
+    exit: text(document, "exit"),
+  };
+}
+
+export function toJobRuns(document: unknown): JobRuns {
+  return {
+    applicationId: text(document, "applicationId"),
+    type: text(document, "type"),
+    total: number(document, "total"),
+    runs: documents(document, "runs").map(toJobRun),
+  };
+}
+
+export function toDeleteJobRunResult(document: unknown): DeleteJobRunResult {
+  return {
+    applicationId: text(document, "applicationId"),
+    runId: text(document, "runId"),
+    deleted: flag(document, "deleted"),
+  };
+}
+
+export function toJobHistoryCleared(document: unknown): JobHistoryCleared {
+  return { applicationId: text(document, "applicationId"), removed: number(document, "removed") };
 }
 
 export function toInfrastructureResult(document: unknown): InfrastructureResult {

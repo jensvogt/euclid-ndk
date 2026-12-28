@@ -50,7 +50,10 @@ import {
   toEgressSiteRemoved,
   toEgressSites,
   toEgressThrottle,
+  toDeleteJobRunResult,
   toInfrastructureResult,
+  toJobHistoryCleared,
+  toJobRuns,
   toLoadReport,
   toLogLevelResult,
   toPlatform,
@@ -70,7 +73,10 @@ import {
   type EgressSiteRemoved,
   type EgressSites,
   type EgressThrottle,
+  type DeleteJobRunResult,
   type InfrastructureResult,
+  type JobHistoryCleared,
+  type JobRuns,
   type LoadReport,
   type LogLevelResult,
   type Platform,
@@ -164,6 +170,45 @@ export const DEFAULT_MAX_INSTANCES = 1;
 
 /** How long an instance has to become ready before the manager gives up on it, in milliseconds. */
 export const DEFAULT_READY_TIMEOUT_MS = 30_000;
+
+/**
+ * How many runs {@link EuclidEap.listJobRuns} asks for when the caller says nothing - the server's own
+ * default, sent explicitly so that what this SDK asks for does not change under a client when the server's
+ * default does.
+ */
+export const DEFAULT_JOB_RUN_PAGE_SIZE = 50;
+
+/**
+ * The states a {@link import("../dto/eap.js").JobRun} reads as. `RUNNING` until the worker reports the end, and then one of the
+ * four below - or {@link RUN_LOST}, which is not an end the worker reported at all.
+ */
+export const RUN_RUNNING = "RUNNING";
+/** Exited 0. */
+export const RUN_COMPLETED = "COMPLETED";
+/** Exited with anything else. */
+export const RUN_CRASHED = "CRASHED";
+/** Killed for its memory, by the kernel's OOM killer or the runtime's own limit. */
+export const RUN_OOM_KILLED = "OOM_KILLED";
+/** Stopped on request, rather than having finished what it was doing. */
+export const RUN_STOPPED = "STOPPED";
+/**
+ * A row still open when the same slot reported a new start: the end of that run was never heard of, so how
+ * it went is not known rather than known to have failed. A node that went away mid-run leaves these behind.
+ */
+export const RUN_LOST = "LOST";
+
+/**
+ * Which page of a run history to read.
+ *
+ * Paged but not sorted: the server answers newest first and takes no ordering, since a history is read
+ * backwards from now or not at all.
+ */
+export interface JobRunsOptions {
+  /** How many runs, 50 unless said. **0 is every run on record.** */
+  pageSize?: number;
+  /** The zero-based page. */
+  pageIndex?: number;
+}
 
 /** Everything a deployment says beyond what it runs and where the artifact is. */
 export interface CreateApplicationOptions {
@@ -731,6 +776,66 @@ export class EuclidEap extends ModuleClient {
   /** One application, by its ID, with the instances that are answering for it. */
   async getApplication(applicationId: string): Promise<Application> {
     return this.#application("get-application", { applicationId });
+  }
+
+  // -- job history -----------------------------------------------------------------------------
+
+  /**
+   * An application's run history: when each process started, how long it took and how it ended, newest
+   * first.
+   *
+   * Kept for a {@link TYPE_JOB} and not for a {@link TYPE_PROCESS}, which is why
+   * {@link JobRuns.type} comes back with it - an empty `runs` on a PROCESS means the history is not kept
+   * for that kind of application rather than that it never started. The server removes rows after its
+   * retention window, ninety days by default.
+   *
+   * `pageSize` defaults to 50 and `pageIndex` to the first page; **0 is every run on record**, which on a
+   * job firing every minute is a large answer. {@link JobRuns.total} is the count of all of them whatever
+   * the page, so paging through does not need a second call to know how far it goes.
+   *
+   * Administrator-only, server-side, like everything that reads an application's definition.
+   *
+   * @param applicationId application ID
+   * @param options the page to read
+   */
+  async listJobRuns(applicationId: string, options: JobRunsOptions = {}): Promise<JobRuns> {
+    return toJobRuns(
+      await this.call("list-job-runs", {
+        applicationId,
+        pageSize: options.pageSize ?? DEFAULT_JOB_RUN_PAGE_SIZE,
+        pageIndex: options.pageIndex ?? 0,
+      }),
+    );
+  }
+
+  /**
+   * Removes one run from an application's history.
+   *
+   * By `runId` rather than `instanceId`, because a job that failed and was retried has several runs sharing
+   * one instance - see {@link import("../dto/eap.js").JobRun}.
+   *
+   * A run that has **not ended** is refused with HTTP 409: its row is what the worker's report of the end
+   * will close, so it is deletable once it has finished. An unknown run, or an unknown application, is
+   * HTTP 404 - as is a run somebody else deleted in the meantime, which is the same answer on purpose.
+   *
+   * @param applicationId application ID
+   * @param runId the `runId` a listing showed
+   */
+  async deleteJobRun(applicationId: string, runId: string): Promise<DeleteJobRunResult> {
+    return toDeleteJobRunResult(await this.call("delete-job-run", { applicationId, runId }));
+  }
+
+  /**
+   * Removes an application's run history: every run that has ended.
+   *
+   * A run still going is kept, so the end of it still has a row to close - so clearing the history of a job
+   * firing right now can leave one run behind, and the `removed` count says how many actually went. The
+   * application itself, its schedule included, is untouched.
+   *
+   * @param applicationId application ID
+   */
+  async clearJobHistory(applicationId: string): Promise<JobHistoryCleared> {
+    return toJobHistoryCleared(await this.call("clear-job-history", { applicationId }));
   }
 
   // -- logging ---------------------------------------------------------------------------------

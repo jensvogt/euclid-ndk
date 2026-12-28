@@ -912,6 +912,7 @@ without both bounds - throws before the request is sent.
 | `applyInfrastructure`, `planInfrastructure` | making the installation match the application's own declaration, or seeing what that would do |
 | `listPlatforms`, `getPlatform`, `applyPlatform`, `planPlatform` | the shared infrastructure nobody's application owns |
 | `setApplicationLimits` | what one instance of an application may use |
+| `listJobRuns`, `deleteJobRun`, `clearJobHistory` | when a job ran, how long it took and how it ended |
 | `setLogLevel`, `resetLogLevel` | what one application logs, without restarting it |
 | `reportLoad` | an application telling euclid how busy it is, which is what the autoscaler acts on |
 | `acquireEgressPermit`, `releaseEgressPermit`, `reportEgressThrottled` | an application pacing its calls to an outside site, across all of its instances |
@@ -1026,6 +1027,49 @@ silently stopped firing.
 ```ts
 await eap.updateApplication("nightly-import", { type: TYPE_PROCESS, schedule: "" });
 ```
+
+### Job history
+
+Every firing of a job leaves a row: when the process started, where it ran, how long it took and how it
+ended.
+
+```ts
+const history = await eap.listJobRuns("nightly-import");           // newest first, 50 at a time
+const [latest] = history.runs;
+console.log(latest?.state, latest?.elapsedMs, latest?.exit);       // "COMPLETED", 271000, "exit code 0"
+
+await eap.listJobRuns("nightly-import", { pageSize: 100, pageIndex: 1 });
+await eap.listJobRuns("nightly-import", { pageSize: 0 });          // every run on record
+```
+
+`total` is every run on record whatever the page, so paging through does not need a second call to know how
+far it goes. `pageSize: 0` is no limit, which on a job firing every minute is a large answer.
+
+History is kept for a `JOB` and not for a `PROCESS`, which is why `type` comes back with it: an empty `runs`
+on a `PROCESS` means the history is not kept for that kind of application rather than that it never started.
+Rows are removed after the installation's retention window, ninety days by default - so a history reaching
+back no further than that was not cleared.
+
+`runId` is what names one row, and the only field that does: a job that failed and was retried has several
+runs sharing one `instanceId`, since each attempt ran in the same slot. It is also what `deleteJobRun` takes.
+
+A run still going reads `state: "RUNNING"` with an **empty `endedAt`** - rather than a time nobody can read -
+and `elapsedMs` is then how long it has been running so far rather than how long it took. `exit` is the
+worker's own words for how the process ended (`"exit code 0"`, `"signal 9 - the kernel's OOM killer"`), empty
+while it runs and empty from a worker too old to send it. `pid` is `-1` when the worker did not say, which is
+not a process whose id was zero. The states after `RUNNING` are `COMPLETED` (exited 0), `CRASHED` (exited
+otherwise), `OOM_KILLED`, `STOPPED` (stopped on request) and `LOST` - a row still open when the same slot
+reported a new start, so how that run went was never heard of.
+
+```ts
+await eap.deleteJobRun("nightly-import", latest.runId);
+const { removed } = await eap.clearJobHistory("nightly-import");
+```
+
+Both keep a run that has **not ended**: its row is what the worker's report of the end will close. So
+`deleteJobRun` on one still going is refused with HTTP 409 - it is deletable once it has finished - and
+`clearJobHistory` on a job firing right now leaves that one behind, which is what the `removed` count says.
+Neither touches the application or its schedule.
 
 ### Worker nodes
 

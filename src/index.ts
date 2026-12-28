@@ -102,6 +102,7 @@ export type {
 } from "./dto/eag.js";
 export type {
   Application,
+  DeleteJobRunResult,
   DeleteNodeResult,
   DrainNodeResult,
   EgressLimitResult,
@@ -116,6 +117,9 @@ export type {
   InfrastructureChange,
   InfrastructureKept,
   InfrastructureResult,
+  JobHistoryCleared,
+  JobRun,
+  JobRuns,
   LoadReport,
   LogLevelResult,
   Platform,
@@ -319,6 +323,7 @@ export {
   type UpdateRouteChanges,
 } from "./modules/eag.js";
 export {
+  DEFAULT_JOB_RUN_PAGE_SIZE,
   DEFAULT_MAX_INSTANCES,
   DEFAULT_MIN_INSTANCES,
   DEFAULT_READY_TIMEOUT_MS,
@@ -341,6 +346,12 @@ export {
   RUNTIME_NODEJS,
   RUNTIME_PYTHON,
   RUNTIME_RUST,
+  RUN_COMPLETED,
+  RUN_CRASHED,
+  RUN_LOST,
+  RUN_OOM_KILLED,
+  RUN_RUNNING,
+  RUN_STOPPED,
   STATE_RUNNING,
   STATE_STOPPED,
   TYPE_JOB,
@@ -348,6 +359,7 @@ export {
   type ApplicationLimits,
   type ApplyInfrastructureOptions,
   type CreateApplicationOptions,
+  type JobRunsOptions,
   type PlanInfrastructureOptions,
   type PlatformOptions,
   type ReportLoadOptions,
