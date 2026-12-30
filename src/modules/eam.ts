@@ -749,6 +749,11 @@ export class EuclidSession {
    * reserved for addresses that do not exist (RFC 2606), it is what a worker node's principal is registered
    * with, and no code could reach it.
    *
+   * One field of the answer is worth not trusting: `register` builds its user field by field and never sets
+   * {@link User.emailVerified}, so it comes back `true` even for a user who was just created unverified and
+   * emailed a code. {@link listUsers} and {@link getUser} report it from what was stored and are right. Read
+   * it from one of those, not from here, until the server fills it in.
+   *
    * @throws {EuclidServiceError} HTTP 409 if the user already exists, {@link VERIFICATION_WRONG_CODE} if the
    *   code is not the one that was sent, {@link VERIFICATION_CODE_GONE} if it expired, was used or was tried
    *   too often - and 400 if verification is on and `email` is not a valid address.
