@@ -91,6 +91,20 @@ export interface User {
   ern: string;
   password: string;
   email: string;
+  /**
+   * Whether this user has shown that they can read the address above.
+   *
+   * False only between registering on an installation that verifies email addresses and the first login,
+   * which takes the emailed code - so this is what says that a user cannot log in yet, and why. Their
+   * password alone gets them nowhere until then: no token, no access key, and HTTP Basic, FTP and SFTP
+   * refuse them too.
+   *
+   * **True when the server does not send it**, which is what an installation older than the field means by
+   * saying nothing - see {@link import("../modules/eam.js").EuclidEam.sendRegistrationCode}. Reading an
+   * absent field as false would report every user of such an installation as waiting on a code that
+   * nothing is going to ask them for.
+   */
+  emailVerified: boolean;
   accountId: string;
   region: string;
   created: string;
@@ -236,6 +250,8 @@ export function toUser(document: unknown): User {
     ern: text(document, "ern"),
     password: text(document, "password"),
     email: text(document, "email"),
+    // True when absent, as the server's own DTO defaults it: see the field.
+    emailVerified: flag(document, "emailVerified", true),
     accountId: text(document, "accountId"),
     region: text(document, "region"),
     created: text(document, "created"),

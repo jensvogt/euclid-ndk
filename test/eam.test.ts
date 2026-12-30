@@ -363,6 +363,31 @@ describe("operations", () => {
     assert.deepEqual(result.items.map((user) => user.userId), ["jens", "alice"]);
     // A field the server did not send reads as empty rather than throwing.
     assert.equal(result.items[1]?.email, "");
+    // Except emailVerified, which is true when absent: an installation older than the field would
+    // otherwise report everybody on it as waiting on a code nothing is going to ask them for.
+    assert.equal(result.items[0]?.emailVerified, true);
+    assert.equal(result.items[1]?.emailVerified, true);
+  });
+
+  it("reads a user who has still to verify their email address", async () => {
+    prepared();
+    gateway.answer("eam", "list-users", {
+      total: 2,
+      users: [
+        { userId: "jens", email: "jens@example.com", emailVerified: true },
+        { userId: "jane", email: "jane@example.com", emailVerified: false },
+      ],
+    });
+
+    const session = await Euclid.forServer(gateway.baseUrl).login("jens", "secret");
+    const result = await session.listUsers();
+    session.close();
+
+    // The one thing this field is for: telling a user who cannot log in yet from one who simply has not.
+    assert.deepEqual(
+      result.items.filter((user) => !user.emailVerified).map((user) => user.userId),
+      ["jane"],
+    );
   });
 
   it("gets one user by id, in the shape a listing uses", async () => {

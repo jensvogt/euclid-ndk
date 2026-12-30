@@ -346,6 +346,17 @@ undo a registration: the user exists, unverified, and their first login sends a 
 the fields it knows and ignores the rest, so this costs nothing against a server that does not verify
 addresses at all.
 
+Who is still waiting is readable from the user itself: `emailVerified` is false between registering and that
+first login, and nothing else on a user says that their password gets them nowhere yet.
+
+```ts
+const waiting = (await session.listUsers()).items.filter((user) => !user.emailVerified);
+```
+
+It reads **true when the server does not send it**, which is what an installation older than the field means
+by saying nothing - otherwise every user of one would be reported as waiting on a code that nothing is going
+to ask them for.
+
 ### Roles and grants
 
 Access is a role granted to a principal, scoped. A **role** is a named set of permissions belonging to one
