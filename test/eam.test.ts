@@ -16,7 +16,18 @@ import { afterEach, beforeEach, describe, it } from "node:test";
 import { RFC9421 } from "../src/index.js";
 import { save } from "../src/credentials.js";
 import { Euclid } from "../src/index.js";
-import { AUTH_BEARER, AUTH_SIGNATURE, ENDS_WITH, REGEX, ROLE_OPERATOR } from "../src/index.js";
+import {
+  AUTH_BEARER,
+  AUTH_SIGNATURE,
+  ENDS_WITH,
+  REGEX,
+  ROLE_OPERATOR,
+  VERIFICATION_CODE_GONE,
+  VERIFICATION_NOT_SENT,
+  VERIFICATION_REQUIRED,
+  VERIFICATION_TOO_SOON,
+  VERIFICATION_WRONG_CODE,
+} from "../src/index.js";
 import { EuclidAuthenticationError, EuclidServiceError } from "../src/errors.js";
 import { ACCESS_KEY_ID, FakeGateway, prepareLogin, token, type RecordedRequest } from "./fake-gateway.js";
 
@@ -53,7 +64,7 @@ describe("login", () => {
 
     const session = await Euclid.forServer(gateway.baseUrl).access().credentials("jens", "secret").login();
 
-    assert.deepEqual(gateway.last().json(), { userId: "jens", password: "secret", email: "" });
+    assert.deepEqual(gateway.last().json(), { userId: "jens", password: "secret", email: "", verificationCode: "" });
     assert.equal(gateway.last().headers["x-euclid-target"], "eam");
     assert.equal(gateway.last().headers["x-euclid-action"], "login");
     assert.deepEqual([session.userId, session.accountId, session.region], ["jens", "000000000000", "eu-central-1"]);
@@ -68,7 +79,7 @@ describe("login", () => {
 
     const session = await Euclid.forServer(gateway.baseUrl).access().email("jens@example.com").password("s").login();
 
-    assert.deepEqual(gateway.last().json(), { userId: "", password: "s", email: "jens@example.com" });
+    assert.deepEqual(gateway.last().json(), { userId: "", password: "s", email: "jens@example.com", verificationCode: "" });
     session.close();
   });
 
@@ -98,6 +109,74 @@ describe("login", () => {
     await assert.rejects(() => Euclid.forServer(gateway.baseUrl).access().login(), /username or email/);
     await assert.rejects(() => Euclid.forServer(gateway.baseUrl).access().username("jens").login(), /password/);
     assert.equal(gateway.requests.length, 0);
+  });
+
+  it("asks for a verification code on a first login, and takes it on the next", async () => {
+    // 428 is not a refusal of the password: the address has to be verified, and a code has just been
+    // emailed. There is no action to ask for one - logging in without a code is what sends it.
+    gateway.answer(
+      "eam",
+      "login",
+      { error: "Email verification required: a code was sent to your email address, pass it as verificationCode" },
+      VERIFICATION_REQUIRED,
+    );
+
+    const builder = Euclid.forServer(gateway.baseUrl).access().credentials("jens", "secret").useCache(false);
+
+    await assert.rejects(
+      () => builder.login(),
+      (error: EuclidAuthenticationError) => {
+        assert.equal(error.status, VERIFICATION_REQUIRED);
+        return true;
+      },
+    );
+
+    prepared();
+    const session = await builder.verificationCode("17390428").login();
+
+    assert.deepEqual(gateway.last().json(), {
+      userId: "jens",
+      password: "secret",
+      email: "",
+      verificationCode: "17390428",
+    });
+    session.close();
+  });
+
+  it("takes the code through the shorthand too, not only the builder", async () => {
+    prepared();
+
+    const session = await Euclid.forServer(gateway.baseUrl).login("jens", "secret", {
+      verificationCode: "17390428",
+      useCache: false,
+    });
+
+    assert.equal((gateway.last().json() as Record<string, unknown>)["verificationCode"], "17390428");
+    session.close();
+  });
+
+  it("tells a wrong code from a used-up one, which take different things next", async () => {
+    // Another try is allowed on 422; on 410 there is nothing left to compare with and a new code has
+    // to be sent - which is this same login without one.
+    gateway.answer("eam", "login", { error: "Wrong verification code" }, VERIFICATION_WRONG_CODE);
+    const builder = Euclid.forServer(gateway.baseUrl).access().credentials("jens", "secret").useCache(false);
+
+    await assert.rejects(
+      () => builder.verificationCode("00000000").login(),
+      (error: EuclidAuthenticationError) => {
+        assert.deepEqual([error.status, error.reason], [VERIFICATION_WRONG_CODE, "Wrong verification code"]);
+        return true;
+      },
+    );
+
+    gateway.answer("eam", "login", { error: "No valid verification code: it expired, was used or was tried too often" }, VERIFICATION_CODE_GONE);
+    await assert.rejects(
+      () => builder.verificationCode("17390428").login(),
+      (error: EuclidAuthenticationError) => {
+        assert.equal(error.status, VERIFICATION_CODE_GONE);
+        return true;
+      },
+    );
   });
 });
 
@@ -595,6 +674,130 @@ describe("operations", () => {
 });
 
 // -- session refresh ----------------------------------------------------------------------------------
+
+describe("registering a user", () => {
+  const REGISTERED = {
+    userId: "alice",
+    ern: "ern:eam:user/alice",
+    email: "alice@example.com",
+    accountId: "000000000000",
+    region: "eu-central-1",
+  };
+
+  it("defaults the account and region to the session's own, and sends no code", async () => {
+    prepared();
+    gateway.answer("eam", "register", { user: REGISTERED });
+
+    const session = await Euclid.forServer(gateway.baseUrl).login("jens", "secret");
+    const user = await session.register("alice", "s3cret", { email: "alice@example.com" });
+
+    // No code is the ordinary registration: it is emailed to the user, so whoever registers them
+    // rarely has one. They are asked for it on their first login.
+    assert.deepEqual(gateway.last().json(), {
+      userId: "alice",
+      password: "s3cret",
+      email: "alice@example.com",
+      accountId: "000000000000",
+      region: "eu-central-1",
+      isAdmin: false,
+      verificationCode: "",
+    });
+    assert.deepEqual([user.userId, user.email], ["alice", "alice@example.com"]);
+    session.close();
+  });
+
+  it("passes a code that verified the address beforehand", async () => {
+    prepared();
+    gateway.answer("eam", "send-registration-code", {
+      userId: "alice",
+      email: "alice@example.com",
+      expiresIn: 600,
+    });
+    gateway.answer("eam", "register", { user: REGISTERED });
+
+    const session = await Euclid.forServer(gateway.baseUrl).login("jens", "secret");
+    const sent = await session.sendRegistrationCode("alice", "alice@example.com");
+
+    assert.deepEqual(gateway.last().json(), { userId: "alice", email: "alice@example.com" });
+    // Never the code: having received the email is the whole of what it proves.
+    assert.deepEqual([sent.userId, sent.email, sent.expiresIn], ["alice", "alice@example.com", 600]);
+
+    await session.register("alice", "s3cret", {
+      email: "alice@example.com",
+      verificationCode: "17390428",
+      isAdmin: true,
+    });
+
+    // The same address the code was sent to: the code is for the pair, not for the user alone.
+    assert.deepEqual(gateway.last().json(), {
+      userId: "alice",
+      password: "s3cret",
+      email: "alice@example.com",
+      accountId: "000000000000",
+      region: "eu-central-1",
+      isAdmin: true,
+      verificationCode: "17390428",
+    });
+    session.close();
+  });
+
+  it("registers into another account and region when told to", async () => {
+    prepared();
+    gateway.answer("eam", "register", { user: { ...REGISTERED, accountId: "111", region: "us-east-1" } });
+
+    const session = await Euclid.forServer(gateway.baseUrl).login("jens", "secret");
+    await session.register("alice", "s3cret", { accountId: "111", region: "us-east-1" });
+
+    const sent = gateway.last().json() as Record<string, unknown>;
+    assert.deepEqual([sent["accountId"], sent["region"]], ["111", "us-east-1"]);
+    session.close();
+  });
+
+  it("surfaces each verification refusal as its own status", async () => {
+    prepared();
+    const session = await Euclid.forServer(gateway.baseUrl).login("jens", "secret");
+
+    // A code sent recently still stands, so the answer is to use that one rather than ask again.
+    gateway.answer("eam", "send-registration-code", { error: "A code was sent to this address less than 60 seconds ago and is still valid" }, VERIFICATION_TOO_SOON);
+    await assert.rejects(
+      () => session.sendRegistrationCode("alice", "alice@example.com"),
+      (error: EuclidServiceError) => {
+        assert.deepEqual([error.action, error.status], ["send-registration-code", VERIFICATION_TOO_SOON]);
+        return true;
+      },
+    );
+
+    // Nothing is wrong with the request here - it is the mail server, which is an operator's problem.
+    gateway.answer("eam", "send-registration-code", { error: "Verification code could not be sent: connection refused" }, VERIFICATION_NOT_SENT);
+    await assert.rejects(
+      () => session.sendRegistrationCode("alice", "alice@example.com"),
+      (error: EuclidServiceError) => {
+        assert.equal(error.status, VERIFICATION_NOT_SENT);
+        return true;
+      },
+    );
+
+    // register refuses a wrong code and a used-up one apart, exactly as login does.
+    gateway.answer("eam", "register", { error: "Wrong verification code" }, VERIFICATION_WRONG_CODE);
+    await assert.rejects(
+      () => session.register("alice", "s3cret", { email: "alice@example.com", verificationCode: "00000000" }),
+      (error: EuclidServiceError) => {
+        assert.deepEqual([error.action, error.status], ["register", VERIFICATION_WRONG_CODE]);
+        return true;
+      },
+    );
+
+    gateway.answer("eam", "register", { error: "No valid verification code for this user and email" }, VERIFICATION_CODE_GONE);
+    await assert.rejects(
+      () => session.register("alice", "s3cret", { email: "alice@example.com", verificationCode: "17390428" }),
+      (error: EuclidServiceError) => {
+        assert.equal(error.status, VERIFICATION_CODE_GONE);
+        return true;
+      },
+    );
+    session.close();
+  });
+});
 
 describe("session refresh", () => {
   it("presents the fresh token from then on, and caches it", async () => {

@@ -69,6 +69,22 @@ export interface Role {
   modified: string;
 }
 
+/**
+ * That a verification code was emailed, and how long it is good for.
+ *
+ * **Never the code itself**: having received the email is the whole of what it proves, so a caller that
+ * could read the code here would be a caller that did not need the email.
+ *
+ * `expiresIn` is seconds from when the answer was sent, not an instant, since it is the installation's
+ * setting rather than a deadline computed per code - ten minutes unless configured otherwise.
+ */
+export interface RegistrationCode {
+  userId: string;
+  /** The address it went to, which is also the one `register` has to be given. */
+  email: string;
+  expiresIn: number;
+}
+
 /** A user. `password` is a hash when the server sends one at all - never the plaintext. */
 export interface User {
   userId: string;
@@ -224,6 +240,14 @@ export function toUser(document: unknown): User {
     region: text(document, "region"),
     created: text(document, "created"),
     modified: text(document, "modified"),
+  };
+}
+
+export function toRegistrationCode(document: unknown): RegistrationCode {
+  return {
+    userId: text(document, "userId"),
+    email: text(document, "email"),
+    expiresIn: number(document, "expiresIn"),
   };
 }
 

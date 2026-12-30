@@ -240,6 +240,7 @@ counts them too.
 | Method | Action |
 | --- | --- |
 | `listUsers`, `getUser`, `register`, `deleteUser` | users |
+| `sendRegistrationCode` | emailing a code to verify an address before the user exists |
 | `changeUserId`, `changeEmail` | renaming a user, or giving them another address to log in with, as an administrator |
 | `copyUser`, `copyUserGroup` | a new user who stands where another stands; a group with another's members and grants |
 | `changePassword`, `resetPassword` | your own password, given the current one; or somebody else's, as an administrator |
@@ -274,6 +275,76 @@ way of *being* the original - access keys, a federated identity, sessions. The c
 and its own email, since an email is unique across users. `copyUserGroup` copies every member and grant;
 what it cannot copy is what a name means, so a copy of the administrators group makes nobody an
 administrator.
+
+### Registering a user, and verifying the address
+
+`register` creates a user. It is administrator-only, with one exception the server makes on purpose: when
+the user store is **completely empty** the call goes through unauthenticated and the new user is made an
+administrator, so an installation can always be bootstrapped.
+
+```ts
+const user = await session.register("alice", "s3cret", { email: "alice@example.com" });
+```
+
+An installation can be configured to verify email addresses
+(`euclid.modules.eam.email-verification.enabled`). Where it is, every registration but that very first one
+needs a valid `email`, and the user is emailed an 8-digit code which they are **asked for on their first
+login**. That is the ordinary flow, and nothing here has to pass a code: the code goes to the user, not to
+the administrator registering them.
+
+The login side of it is a refusal with a status of its own, so a client can tell what to do next:
+
+```ts
+import { EuclidAuthenticationError, VERIFICATION_REQUIRED, VERIFICATION_WRONG_CODE } from "euclid-ndk";
+
+const builder = Euclid.forServer(url).access().credentials("alice", "s3cret");
+try {
+  session = await builder.login();
+} catch (error) {
+  if (error instanceof EuclidAuthenticationError && error.status === VERIFICATION_REQUIRED) {
+    // A code has just been emailed. Ask the user for it, then log in again.
+    session = await builder.verificationCode(await askTheUser()).login();
+  } else throw error;
+}
+```
+
+| Status | Constant | What it means |
+| --- | --- | --- |
+| 428 | `VERIFICATION_REQUIRED` | First login, no code given - one has just been emailed |
+| 422 | `VERIFICATION_WRONG_CODE` | Not that code; another try is allowed |
+| 410 | `VERIFICATION_CODE_GONE` | Expired, used, or tried too often - a new one has to be sent |
+| 429 | `VERIFICATION_TOO_SOON` | A code sent recently still stands; use that one |
+| 502 | `VERIFICATION_NOT_SENT` | The mail server would not take it - an operator's problem, not the user's |
+
+**There is no action that asks for a code.** Logging in again without one is what sends another, and that is
+deliberate: nobody is authenticated at that point, so anything else would let an unauthenticated caller have
+euclid email anybody. For the same reason the code is only ever checked after the password has been found
+right - otherwise the refusal itself would say that a user exists.
+
+A code is for **one user and one address together**, is used up by the login that gets it right, and each
+wrong guess costs an attempt. 428 is not a refusal of the password, so a client that treats every
+`EuclidAuthenticationError` as bad credentials will tell the user the wrong thing - check `error.status`.
+
+To verify the address *before* the user exists - an operator setting up an account while the person is on
+the phone - send the code first and pass it to `register`:
+
+```ts
+const { expiresIn } = await session.sendRegistrationCode("alice", "alice@example.com");
+await session.register("alice", "s3cret", { email: "alice@example.com", verificationCode: code });
+```
+
+The answer says the address and how long the code is good for in seconds - **never the code**, since having
+received the email is the whole of what it proves. `register` has to be given the same address, and the user
+registered this way logs in with the password alone.
+
+Two things are true whatever the installation says. An address under `.invalid` is registered without a code,
+because the domain is reserved for addresses that do not exist (RFC 2606) and is what a worker node's
+principal is registered with - no code could reach it. And a mail server that will not take the code does not
+undo a registration: the user exists, unverified, and their first login sends a code of its own.
+
+`verificationCode` travels on every login and registration, empty when there is none. An older euclid reads
+the fields it knows and ignores the rest, so this costs nothing against a server that does not verify
+addresses at all.
 
 ### Roles and grants
 

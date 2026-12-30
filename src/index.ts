@@ -88,6 +88,7 @@ export type {
   MyAccounts,
   Namespace,
   Page,
+  RegistrationCode,
   User,
   UserGroup,
 } from "./dto/eam.js";
@@ -297,12 +298,19 @@ export {
   ROLE_PUBLISHER,
   ROLE_READER,
   ROLE_TRANSFER,
+  VERIFICATION_CODE_DIGITS,
+  VERIFICATION_CODE_GONE,
+  VERIFICATION_NOT_SENT,
+  VERIFICATION_REQUIRED,
+  VERIFICATION_TOO_SOON,
+  VERIFICATION_WRONG_CODE,
   type AuthMode,
   type GrantOptions,
   type ListGrantsOptions,
   type ListOptions,
   type ListRolesOptions,
   type PermissionCheck,
+  type RegisterOptions,
 } from "./modules/eam.js";
 export {
   DEFAULT_UPLOAD_PART_SIZE,
@@ -567,6 +575,14 @@ export const VERSION = "0.27.0";
 /** Options {@link Euclid.login} passes through to the builder, for the case that needs no builder. */
 export interface LoginOptions {
   email?: string;
+  /**
+   * The code emailed for a first login on an installation that verifies email addresses - see
+   * {@link import("./modules/eam.js").EuclidEam.verificationCode}.
+   *
+   * There is nothing to pass on a first attempt: a login without one is what has a code sent, and is refused
+   * with {@link import("./modules/eam.js").VERIFICATION_REQUIRED} to say so.
+   */
+  verificationCode?: string;
   namespace?: string;
   caCertPath?: string | null;
   verify?: boolean;
@@ -620,6 +636,7 @@ export class Euclid {
     if (username !== undefined) builder.username(username);
     if (password !== undefined) builder.password(password);
     if (options.email !== undefined) builder.email(options.email);
+    if (options.verificationCode !== undefined) builder.verificationCode(options.verificationCode);
     if (options.namespace !== undefined) builder.namespace(options.namespace);
     if (options.caCertPath !== undefined) builder.caCertPath(options.caCertPath);
     if (options.verify !== undefined) builder.verify(options.verify);

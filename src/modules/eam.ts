@@ -44,8 +44,10 @@ import {
   toGrant,
   toRole,
   toPage,
+  toRegistrationCode,
   toUser,
   toUserGroup,
+  type RegistrationCode,
   type User,
   type UserGroup,
 } from "../dto/eam.js";
@@ -84,6 +86,32 @@ export interface GrantOptions {
   resources?: string[];
   /** The account to grant in, the caller's own unless given. Naming another needs admin rights on it. */
   accountId?: string;
+}
+
+/** Everything a registration says beyond the user id and the password. */
+export interface RegisterOptions {
+  /**
+   * The address to reach them at - and, on an installation that verifies addresses, the one a code is sent
+   * to. Required there, and refused with HTTP 400 when it is not a valid address.
+   */
+  email?: string;
+  /** The account to register into, this session's own unless given. */
+  accountId?: string;
+  /** The region to register in, this session's own unless given. */
+  region?: string;
+  /**
+   * Whether to make the new user an administrator - which is membership in the `administrator` group rather
+   * than a flag on the user. Ignored unless the caller is an administrator themselves, and implied for the
+   * very first user an installation has.
+   */
+  isAdmin?: boolean;
+  /**
+   * A code from {@link EuclidSession.sendRegistrationCode}, to verify the address before the user exists.
+   *
+   * Left out - the ordinary case - the user is emailed one and asked for it on their first login. See
+   * {@link EuclidSession.register}.
+   */
+  verificationCode?: string;
 }
 
 /** How a role listing is paged, and whether euclid's own roles are in it. */
@@ -160,6 +188,41 @@ export const AUTH_SIGNATURE = "signature";
 /** Always present the bearer token, even when an access key is available. */
 export const AUTH_BEARER = "bearer";
 
+/**
+ * How many digits are in a verification code, which is what an installation that verifies email
+ * addresses emails a user before their first login.
+ */
+export const VERIFICATION_CODE_DIGITS = 8;
+
+/**
+ * The statuses the email-verification flow refuses with, each meaning a different thing for a client to
+ * do next - which is why they are statuses rather than one 400.
+ *
+ * {@link VERIFICATION_REQUIRED} is a first login on an installation that verifies addresses, made without a
+ * code: **a code has just been emailed**, and the same login with {@link EuclidEam.verificationCode} set is
+ * what finishes it. It comes from `login` only; there is nobody signed in yet to ask any other way, which is
+ * also why logging in again without a code is how to have another sent.
+ */
+export const VERIFICATION_REQUIRED = 428;
+/** Not the code that was sent, and another try is allowed. From `login` and from `register`. */
+export const VERIFICATION_WRONG_CODE = 422;
+/**
+ * Nothing left to compare with: the code expired, was used, or was tried more times than the installation
+ * allows. A new one has to be sent - by logging in without a code, or with
+ * {@link EuclidEam.sendRegistrationCode} before the user exists.
+ */
+export const VERIFICATION_CODE_GONE = 410;
+/**
+ * A code was asked for less than the installation's resend interval ago and the one already sent still
+ * stands - so the answer is to use that one rather than to ask again. From `send-registration-code`.
+ */
+export const VERIFICATION_TOO_SOON = 429;
+/**
+ * The code could not be emailed: the mail server refused it or could not be reached. Nothing is wrong with
+ * the credentials, and nothing was used up, so this is worth telling an operator about rather than the user.
+ */
+export const VERIFICATION_NOT_SENT = 502;
+
 /** How a session authenticates: {@link AUTH_AUTO}, {@link AUTH_SIGNATURE} or {@link AUTH_BEARER}. */
 export type AuthMode = typeof AUTH_AUTO | typeof AUTH_SIGNATURE | typeof AUTH_BEARER;
 
@@ -198,6 +261,7 @@ export class EuclidEam {
   #username: string | null = null;
   #email: string | null = null;
   #password: string | null = null;
+  #verificationCode: string | null = null;
   #namespace: string | null = null;
   // Applied only when the file is actually there, so this default is a no-op on a machine with no
   // euclid deployment and the right thing on one that has.
@@ -246,6 +310,38 @@ export class EuclidEam {
   /** User ID and password together. */
   credentials(username: string, password: string): this {
     return this.username(username).password(password);
+  }
+
+  /**
+   * The code emailed to the user, for a first login on an installation that verifies email addresses.
+   *
+   * Only ever needed once per user: the address is marked verified by the login that gets it right, and
+   * every login after that is the password alone. A code set here is simply ignored by an installation that
+   * does not verify addresses, and by a user whose address is already verified - so a client that always
+   * passes one when it has one does not have to know which installation it is talking to.
+   *
+   * There is no action to request a code and no session to request it from: a login with no code is what has
+   * one sent, which is deliberate, since nobody is authenticated at that point and anybody who could ask
+   * would be able to have euclid email anybody. The sequence is therefore:
+   *
+   * ```ts
+   * try {
+   *   session = await builder.login();
+   * } catch (error) {
+   *   if (error instanceof EuclidAuthenticationError && error.status === VERIFICATION_REQUIRED) {
+   *     // A code has just been emailed - ask the user for it and log in again.
+   *     session = await builder.verificationCode(await askTheUser()).login();
+   *   } else throw error;
+   * }
+   * ```
+   *
+   * A wrong code is {@link VERIFICATION_WRONG_CODE} and another try is allowed;
+   * {@link VERIFICATION_CODE_GONE} means the code expired, was used or was tried too often, and logging in
+   * without one again is what sends a new one.
+   */
+  verificationCode(code: string): this {
+    this.#verificationCode = code;
+    return this;
   }
 
   /**
@@ -321,7 +417,11 @@ export class EuclidEam {
    * calling this repeatedly costs nothing after the first time. Pass `useCache(false)` to force a
    * fresh login.
    *
-   * @throws {EuclidAuthenticationError} if the server refuses the credentials.
+   * @throws {EuclidAuthenticationError} if the server refuses the credentials - including
+   *   {@link VERIFICATION_REQUIRED}, which is not a refusal of the password but a first login on an
+   *   installation that verifies email addresses: a code has just been emailed, and
+   *   {@link verificationCode} is what to log in again with. Check `error.status` before treating one of
+   *   these as a bad password.
    * @throws {Error} if no password, or neither a username nor an email, was set and there is no
    *   cached session to fall back on.
    */
@@ -343,6 +443,10 @@ export class EuclidEam {
       userId: this.#username ?? "",
       password: this.#password,
       email: this.#username ? "" : (this.#email ?? ""),
+      // Empty unless a code was set, which is what the server reads as "none given" and answers with
+      // VERIFICATION_REQUIRED to on a first login - having emailed one. An installation that does not
+      // verify addresses ignores the field.
+      verificationCode: this.#verificationCode ?? "",
     });
 
     const client = new EuclidHttpClient({
@@ -623,11 +727,36 @@ export class EuclidSession {
     return toPage(await this.call("list-users", listPayload(options, "userId")), "users", toUser);
   }
 
-  /** Creates a user. `accountId` and `region` default to this session's own. */
+  /**
+   * Creates a user. `accountId` and `region` default to this session's own.
+   *
+   * Administrator-only, with one exception the server makes on purpose: when the user store is **completely
+   * empty** the call goes through unauthenticated and the new user is made an administrator, so that an
+   * installation can always be bootstrapped. That first user's address is never verified either - nobody
+   * could have made sending email work yet.
+   *
+   * On an installation that verifies email addresses, every other registration needs a valid `email`, and
+   * what happens next depends on whether a code is passed:
+   *
+   * - **Without one** - the usual case, since the code is emailed to the user and an administrator does not
+   *   have it - the user is created unverified and a code is emailed to them. They are asked for it on their
+   *   first login; see {@link EuclidEam.verificationCode}. A mail server that will not take it does not undo
+   *   the registration: the first login sends a code of its own.
+   * - **With one**, from {@link sendRegistrationCode}, the address is verified before the user exists and
+   *   their first login is the password alone. It has to be the code sent for this exact user and address.
+   *
+   * An address under `.invalid` is registered without a code whatever the installation says: the domain is
+   * reserved for addresses that do not exist (RFC 2606), it is what a worker node's principal is registered
+   * with, and no code could reach it.
+   *
+   * @throws {EuclidServiceError} HTTP 409 if the user already exists, {@link VERIFICATION_WRONG_CODE} if the
+   *   code is not the one that was sent, {@link VERIFICATION_CODE_GONE} if it expired, was used or was tried
+   *   too often - and 400 if verification is on and `email` is not a valid address.
+   */
   async register(
     userId: string,
     password: string,
-    options: { email?: string; accountId?: string; region?: string; isAdmin?: boolean } = {},
+    options: RegisterOptions = {},
   ): Promise<User> {
     const response = await this.call("register", {
       userId,
@@ -636,8 +765,36 @@ export class EuclidSession {
       accountId: options.accountId || this.accountId,
       region: options.region || this.region,
       isAdmin: options.isAdmin ?? false,
+      // Empty is "none given", which is the ordinary registration: the code is emailed to the user, so
+      // the administrator registering them rarely has one to pass.
+      verificationCode: options.verificationCode ?? "",
     });
     return toUser((response as { user?: unknown }).user);
+  }
+
+  /**
+   * Emails a verification code to somebody about to be registered, so their address is verified before
+   * {@link register} rather than on their first login.
+   *
+   * Only worth calling when whoever registers the user can also get the code to them - an operator setting
+   * up an account while the person is on the phone. Left out, the ordinary flow does the same work with
+   * nobody holding a code: the user is emailed one when they are registered and asked for it when they first
+   * log in.
+   *
+   * Administrator-only, as registering is: anything less would let anybody have euclid send email to
+   * anybody. The code is for **this user and this address together**, and `register` has to be given the
+   * same `email`.
+   *
+   * The answer says the address and how long the code is good for ({@link RegistrationCode.expiresIn}
+   * seconds) - never the code itself, since having received the email is the whole of what it proves.
+   *
+   * @throws {EuclidServiceError} 400 if the installation does not verify addresses at all, or the address is
+   *   under `.invalid` and so is registered without a code; 409 if the user already exists - a code is for
+   *   registering, not for an address change; {@link VERIFICATION_TOO_SOON} if one was sent recently and
+   *   still stands; {@link VERIFICATION_NOT_SENT} if the mail server would not take it.
+   */
+  async sendRegistrationCode(userId: string, email: string): Promise<RegistrationCode> {
+    return toRegistrationCode(await this.call("send-registration-code", { userId, email }));
   }
 
   /**
