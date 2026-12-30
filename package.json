@@ -1,6 +1,6 @@
 {
   "name": "euclid-ndk",
-  "version": "0.28.0",
+  "version": "0.29.0",
   "description": "Node.js SDK for the euclid server",
   "keywords": [
     "euclid",
