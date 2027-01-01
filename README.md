@@ -1209,6 +1209,34 @@ const node = await eap.getNode("worker-01");  // and what it is holding slots fo
 how many are actually serving out of them - a node holding four and running none is the state worth seeing.
 Working that out means walking every pool, which is why a listing does not.
 
+**A name alone is not one node.** Two accounts each have a `worker-1`, and one host runs a worker for dev and
+another for prod under the host's own name - so a node carries its whole identity, and `id` is the four parts
+of it written out:
+
+```ts
+const node = (await eap.listNodes())[0];
+node.id;         // "eu-central-1/000000000000/*/worker-01"
+node.region;     // "eu-central-1"
+node.accountId;  // "000000000000"
+node.namespace;  // "" - every namespace of the account, which the id writes as "*"
+```
+
+An **empty `namespace` means every namespace of the account**, which is the ordinary fleet-wide worker rather
+than a node with nowhere to run. A node registered before nodes had a region has none of the four and an `id`
+that is just its name, which is how it was written then.
+
+`getNode`, `drainNode` and `deleteNode` take **either a name or an id**. The name is what an operator has in
+hand and is enough whenever it is one node's; where it is not, the server refuses with HTTP 409 and lists the
+ids to choose from rather than picking one:
+
+```
+Several nodes are called 'worker-1'; name one by its id: eu-central-1/111/*/worker-1, eu-central-1/222/*/worker-1
+```
+
+A node in a namespace the caller cannot reach is not among them, and is a 404 the way a listing would not have
+shown it. `drainNode` and `deleteNode` answer with the node's bare `name` whichever of the two was sent, so a
+caller that addresses nodes by id keeps its own rather than reading one back.
+
 `drainNode` stops new instances being placed on a node and lets the ones it has leave as they are replaced.
 It is **not** a stop: the node keeps running what it has and keeps renewing, because a node that downed
 tools on being drained would make draining an outage. Taking a host out of service is `drainNode`, then

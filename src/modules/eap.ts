@@ -1027,7 +1027,13 @@ export class EuclidEap extends ModuleClient {
    * walking every pool once, so the server answers it for one node and not for a listing. Each entry says
    * how many slots this node holds and how many are actually serving out of them.
    *
-   * @param node the node's name, as it registered itself
+   * Takes the node's **name or its {@link WorkerNode.id}**. A name is what an operator has in hand and is
+   * enough whenever it is one node's; where it is not - two accounts each with a `worker-1`, or one host
+   * running a worker for dev and another for prod under its own name - the server refuses with HTTP 409 and
+   * lists the ids to choose from rather than picking one. A node in a namespace the caller cannot reach is
+   * not among them, and is a 404 the way a listing would not have shown it.
+   *
+   * @param node the node's name, as it registered itself, or its id
    */
   async getNode(node: string): Promise<WorkerNodeDetails> {
     return toWorkerNodeDetails(await this.call("get-node", { node }));
@@ -1045,7 +1051,11 @@ export class EuclidEap extends ModuleClient {
    * {@link deleteNode} - in that order. {@link deleteNode} on its own does not stop a node: a worker that
    * is still running finds itself unregistered on its next renewal and registers again.
    *
-   * @param node the node's name
+   * Takes a name or an id, as {@link getNode} does, and refuses an ambiguous name the same way. The answer
+   * carries the node's bare `name` whichever was sent, so a caller that addressed a node by id keeps that id
+   * itself rather than reading it back from here.
+   *
+   * @param node the node's name or its {@link WorkerNode.id}
    * @param drained `false` puts it back into service - see {@link resumeNode}, which says that in a word
    */
   async drainNode(node: string, drained = true): Promise<DrainNodeResult> {
@@ -1068,7 +1078,10 @@ export class EuclidEap extends ModuleClient {
    * itself again on its next renewal - so {@link drainNode} and stopping the worker are what take a host out
    * of service, and this is what forgets it afterwards.
    *
-   * @param node the node's name; one that is not registered is HTTP 404
+   * Takes a name or an id, as {@link getNode} does. Freeing a name that several nodes answer to is exactly
+   * where naming the wrong one would cost most, so an ambiguous name is refused with HTTP 409 here too.
+   *
+   * @param node the node's name or its {@link WorkerNode.id}; one that is not registered is HTTP 404
    */
   async deleteNode(node: string): Promise<DeleteNodeResult> {
     return toDeleteNodeResult(await this.call("delete-node", { node }));

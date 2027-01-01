@@ -79,7 +79,11 @@ const APPLICATION = {
 };
 
 const NODE = {
+  id: "eu-central-1/000000000000/*/worker-01",
   name: "worker-01",
+  region: "eu-central-1",
+  accountId: "000000000000",
+  namespace: "",
   address: "10.0.0.17:5566",
   principal: "worker-01",
   labels: { os: "linux", gpu: "true" },
@@ -743,6 +747,13 @@ describe("worker nodes", () => {
     assert.deepEqual(nodes.map((node) => node.name), ["worker-01", "worker-02"]);
     assert.deepEqual(nodes[0]?.labels, { os: "linux", gpu: "true" });
     assert.equal(nodes[0]?.cpuCount, 16);
+    // The whole identity, because a name alone is not one node: two accounts each have a "worker-1",
+    // and one host runs a worker for dev and another for prod under the host's own name.
+    assert.equal(nodes[0]?.id, "eu-central-1/000000000000/*/worker-01");
+    assert.deepEqual([nodes[0]?.region, nodes[0]?.accountId], ["eu-central-1", "000000000000"]);
+    // Empty namespace is "every namespace of this account" - the ordinary fleet-wide worker, which the
+    // id writes as "*" rather than as nothing.
+    assert.equal(nodes[0]?.namespace, "");
     // A node that stopped renewing is still registered, and still has whatever it was running on
     // record - which is how an absent host is told from a deregistered one.
     assert.deepEqual([nodes[1]?.live, nodes[1]?.drained], [false, true]);
@@ -785,6 +796,63 @@ describe("worker nodes", () => {
     const resumed = await eap.resumeNode("worker-01");
     assert.deepEqual(gateway.last().json(), { node: "worker-01", drained: false });
     assert.equal(resumed.drained, false);
+  });
+
+  it("reads a node that serves one namespace, and one too old to have an id", async () => {
+    gateway.answer("eap", "list-nodes", {
+      total: 2,
+      nodes: [
+        { ...NODE, id: "eu-central-1/000000000000/production/worker-02", name: "worker-02", namespace: "production" },
+        // A registration from before nodes had a region: its key is written the way it was then.
+        { name: "worker-ancient", address: "10.0.0.9:5566" },
+      ],
+    });
+
+    const nodes = await eap.listNodes();
+
+    assert.equal(nodes[0]?.namespace, "production");
+    assert.equal(nodes[0]?.id, "eu-central-1/000000000000/production/worker-02");
+    // A field the server did not send reads as empty rather than throwing - and an older server sends
+    // none of the four, which leaves the name as the only thing naming the node, as it was then.
+    assert.deepEqual([nodes[1]?.id, nodes[1]?.region, nodes[1]?.accountId, nodes[1]?.namespace], ["", "", "", ""]);
+    assert.equal(nodes[1]?.name, "worker-ancient");
+  });
+
+  it("takes an id where a name would be several nodes'", async () => {
+    gateway.answer("eap", "get-node", { ...NODE, applications: [] });
+
+    await eap.getNode("eu-central-1/000000000000/*/worker-01");
+    assert.deepEqual(gateway.last().json(), { node: "eu-central-1/000000000000/*/worker-01" });
+
+    // The server takes either, so the name goes out unchanged when that is what a caller has.
+    await eap.getNode("worker-01");
+    assert.deepEqual(gateway.last().json(), { node: "worker-01" });
+
+    // An ambiguous name is refused rather than resolved to one of them, and the refusal lists the ids.
+    gateway.answer(
+      "eap",
+      "get-node",
+      { error: "Several nodes are called 'worker-1'; name one by its id: eu-central-1/111/*/worker-1, eu-central-1/222/*/worker-1" },
+      409,
+    );
+    await assert.rejects(
+      () => eap.getNode("worker-1"),
+      (error: EuclidServiceError) => {
+        assert.deepEqual([error.action, error.status], ["get-node", 409]);
+        assert.match(error.reason, /name one by its id/);
+        return true;
+      },
+    );
+  });
+
+  it("answers a drain with the bare name, whichever of the two was sent", async () => {
+    gateway.answer("eap", "drain-node", { node: "worker-01", drained: true });
+
+    const drained = await eap.drainNode("eu-central-1/000000000000/*/worker-01");
+
+    assert.deepEqual(gateway.last().json(), { node: "eu-central-1/000000000000/*/worker-01", drained: true });
+    // The name, not the id that was sent - so a caller addressing nodes by id keeps its own.
+    assert.equal(drained.node, "worker-01");
   });
 
   it("forgets a node that is gone for good", async () => {

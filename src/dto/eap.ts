@@ -348,7 +348,26 @@ export interface Platform {
  * project, where `Node` is already a DOM interface.
  */
 export interface WorkerNode {
+  /**
+   * The whole identity, as `region/accountId/namespace/name` - with `*` where the node serves every
+   * namespace of its account, and the bare name for a registration from before nodes had a region.
+   *
+   * **A name alone is not one node.** Two accounts each have a `worker-1`, and one host runs a worker for
+   * dev and another for prod under the host's own name. This is what tells them apart, and what
+   * {@link import("../modules/eap.js").EuclidEap.getNode}, `drainNode` and `deleteNode` take when a name
+   * would be several nodes' - see those, which refuse an ambiguous name with HTTP 409 rather than picking
+   * one.
+   */
+  id: string;
   name: string;
+  /** The region the node serves in, and the account it belongs to - two of the four parts of {@link id}. */
+  region: string;
+  accountId: string;
+  /**
+   * The namespace it serves, and **empty for a node that serves every namespace of its account** - which is
+   * the ordinary fleet-wide worker, not a node with nowhere to run. {@link id} writes that case as `*`.
+   */
+  namespace: string;
   /** Where the manager reaches it. */
   address: string;
   /**
@@ -710,7 +729,12 @@ export function toPlatforms(document: unknown): Platform[] {
 
 export function toWorkerNode(document: unknown): WorkerNode {
   return {
+    id: text(document, "id"),
     name: text(document, "name"),
+    region: text(document, "region"),
+    accountId: text(document, "accountId"),
+    // Empty is "every namespace of this account" rather than nothing - see the field.
+    namespace: text(document, "namespace"),
     address: text(document, "address"),
     principal: text(document, "principal"),
     labels: stringMap(document, "labels"),
